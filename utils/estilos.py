@@ -153,6 +153,38 @@ def aplicar_estilo_franciscano():
         color: #9C6644 !important;
         border-top: 3px solid #9C6644 !important;
     }
+        /* Fix de contraste para Expander en Sidebar */
+    [data-testid="stSidebar"] [data-testid="stExpander"] {
+        background-color: #3E2C22 !important;
+        border: 1px solid #9C6644 !important;
+        border-radius: 12px !important;
+    }
+    [data-testid="stSidebar"] [data-testid="stExpander"] summary,
+    [data-testid="stSidebar"] [data-testid="stExpander"] summary:hover {
+        background-color: #3E2C22 !important;
+        color: #F5EFE6 !important;
+        border-radius: 12px !important;
+    }
+    [data-testid="stSidebar"] [data-testid="stExpander"] summary p,
+    [data-testid="stSidebar"] [data-testid="stExpander"] summary svg {
+        color: #F5EFE6 !important;
+        fill: #F5EFE6 !important;
+    }
+    
+    /* Fix de contraste para Selectbox y Number Input en Sidebar */
+    [data-testid="stSidebar"] [data-baseweb="select"] > div,
+    [data-testid="stSidebar"] [data-testid="stNumberInputContainer"] {
+        background-color: #2B1E17 !important;
+        border-color: #9C6644 !important;
+        color: #F5EFE6 !important;
+    }
+    [data-testid="stSidebar"] [data-baseweb="select"] svg,
+    [data-testid="stSidebar"] [data-testid="stNumberInputStepDown"],
+    [data-testid="stSidebar"] [data-testid="stNumberInputStepUp"] {
+        background-color: #3E2C22 !important;
+        color: #F5EFE6 !important;
+        fill: #F5EFE6 !important;
+    }
     </style>
     """, unsafe_allow_html=True)
 
