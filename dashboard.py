@@ -3,7 +3,7 @@ import streamlit as st
 
 st.set_page_config(page_title="ERP Parroquia - Confirmación", layout="wide")
 
-from utils.api import API_URL
+from utils.api import API_URL, api_get
 from utils.estilos import _img_b64, aplicar_estilo_franciscano
 from views.vista_resumen import mostrar_resumen
 from views.vista_visualizador import mostrar_visualizador
@@ -107,6 +107,68 @@ st.sidebar.markdown(
 rol_actual = st.session_state.get("admin_rol", "").strip().lower()
 es_admin = rol_actual in ["administrador", "admin", "coordinador"]
 
+# =========================================================
+# SELECTOR MULTI-AÑO (PROMOCIÓN)
+# =========================================================
+ciclos_data = api_get("/api/v1/admin/ciclos")
+if ciclos_data:
+    anio_activo_srv = ciclos_data.get("anio_activo", 2026)
+    anios_disp = ciclos_data.get("anios_disponibles", [anio_activo_srv])
+else:
+    anio_activo_srv = 2026
+    anios_disp = [2026]
+
+st.session_state["anio_activo"] = anio_activo_srv
+if "anio_seleccionado" not in st.session_state or st.session_state["anio_seleccionado"] not in anios_disp:
+    st.session_state["anio_seleccionado"] = anio_activo_srv
+
+anio_elegido = st.sidebar.selectbox(
+    "📅 Promoción / Año:",
+    options=anios_disp,
+    index=anios_disp.index(st.session_state["anio_seleccionado"]),
+    format_func=lambda a: f"Promoción {a} (Activo)" if a == anio_activo_srv else f"Promoción {a} (Histórico)",
+)
+
+if anio_elegido != st.session_state["anio_seleccionado"]:
+    st.session_state["anio_seleccionado"] = anio_elegido
+    st.cache_data.clear()
+    st.rerun()
+
+if anio_elegido != anio_activo_srv:
+    st.sidebar.warning(
+        f"👁️ Consultando historial {anio_elegido}. Los nuevos registros se guardan en {anio_activo_srv}."
+    )
+
+if rol_actual in ["administrador", "admin"]:
+    with st.sidebar.expander("⚙️ Cambiar Año Operativo"):
+        st.caption("Define el año en el que operarán el Dashboard y la APK móvil.")
+        nuevo_anio = st.number_input(
+            "Año activo:",
+            min_value=2024,
+            max_value=2100,
+            value=int(anio_activo_srv),
+            step=1,
+            key="input_nuevo_anio_activo",
+        )
+        if st.button("Guardar Año Activo", use_container_width=True, key="btn_guardar_anio"):
+            try:
+                r_anio = requests.put(
+                    f"{API_URL}/api/v1/admin/anio-activo",
+                    json={"anio": int(nuevo_anio)},
+                    timeout=15,
+                )
+                if r_anio.status_code == 200:
+                    st.session_state["anio_seleccionado"] = int(nuevo_anio)
+                    st.cache_data.clear()
+                    st.success(f"Año operativo cambiado a {int(nuevo_anio)}.")
+                    st.rerun()
+                else:
+                    st.error(r_anio.json().get("detail", "No se pudo actualizar el año operativo."))
+            except Exception as e:
+                st.error(f"Error de conexión: {e}")
+
+st.sidebar.divider()
+
 TODOS_LOS_MODULOS = [
     "📊 Resumen General",
     "🔎 Visualizador General",
@@ -167,6 +229,8 @@ if st.sidebar.button("🚪 Cerrar sesión", use_container_width=True):
     st.session_state["admin_info"] = ""
     st.session_state["admin_rol"] = ""
     st.session_state["acceso_temporal"] = False
+    st.session_state.pop("anio_seleccionado", None)
+    st.session_state.pop("anio_activo", None)
     st.rerun()
 
 # =========================================================

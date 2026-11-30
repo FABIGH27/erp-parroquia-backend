@@ -5,12 +5,15 @@ from datetime import datetime, timedelta, timezone
 API_URL = "https://erp-parroquia-api.onrender.com"
 PERU_TZ = timezone(timedelta(hours=-5))
 
+
 def ahora_peru() -> datetime:
     return datetime.now(PERU_TZ)
+
 
 @st.cache_resource
 def get_http_session():
     return requests.Session()
+
 
 @st.cache_data(ttl=45, show_spinner=False)
 def _api_get_cached(ruta: str, params=None):
@@ -18,11 +21,18 @@ def _api_get_cached(ruta: str, params=None):
     r.raise_for_status()
     return r.json()
 
+
 def api_get(ruta: str, params=None):
     try:
-        return _api_get_cached(ruta, params)
+        params_final = dict(params) if params else {}
+        if ruta != "/api/v1/admin/ciclos" and "anio" not in params_final:
+            anio_sel = st.session_state.get("anio_seleccionado")
+            if anio_sel is not None:
+                params_final["anio"] = anio_sel
+        return _api_get_cached(ruta, params_final or None)
     except Exception:
         return None
+
 
 COLEGIOS_PARROQUIA = [
     "Mercedes",
