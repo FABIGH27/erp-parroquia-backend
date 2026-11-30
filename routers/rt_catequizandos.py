@@ -340,3 +340,25 @@ def importar_catequizandos_masivo(lista: List[schemas.CatequizandoCreate], db: S
         creados += 1
     db.commit()
     return {"mensaje": "Importación finalizada", "creados": creados, "omitidos": omitidos}
+
+@router.get("/api/v1/portal/consulta/{dni}", tags=["Portal del Catequizando"])
+def consultar_ficha_por_dni(dni: str, db: Session = Depends(get_db)):
+    dni_limpio = dni.strip()
+    if len(dni_limpio) != 8 or not dni_limpio.isdigit():
+        raise HTTPException(status_code=400, detail="Ingresa un DNI válido de 8 dígitos.")
+
+    anio_actual = obtener_anio_activo(db)
+    alumno = db.query(models.Catequizando).filter(
+        models.Catequizando.dni == dni_limpio,
+        models.Catequizando.anio_ciclo == anio_actual
+    ).first()
+
+    if not alumno:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No encontramos un catequizando con ese DNI en la promoción {anio_actual}."
+        )
+
+    ficha = obtener_ficha_completa(alumno.id_cateq, db)
+    ficha["anio_ciclo"] = anio_actual
+    return ficha
