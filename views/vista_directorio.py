@@ -86,14 +86,13 @@ def mostrar_directorio():
         if lista:
             df = pd.DataFrame(lista)
 
-            # Filtros rápidos (buscador + colegio + grupo + bautismo)
+            # Filtros rápidos (buscador + colegio + bautismo)
             @st.fragment
             def _tabla_directorio(df_base):
-                f1, f2, f3, f4 = st.columns([2, 1.2, 1.2, 1.2])
+                f1, f2, f3 = st.columns([2, 1.2, 1.2])
                 busqueda = f1.text_input("🔍 Buscar por DNI, nombre, apellido o celular:", key="busq_cat_dir")
                 filtro_colegio = f2.selectbox("Colegio", ["Todos"] + COLEGIOS_PARROQUIA, key="filt_col_dir")
-                filtro_grp = f3.selectbox("Grupo", ["Todos"] + GRUPOS_OPCIONES, key="dir_filt_grp")
-                filtro_bautismo = f4.selectbox("Bautismo", ["Todos"] + ESTADOS_BAUTISMO, key="filt_baut_dir")
+                filtro_bautismo = f3.selectbox("Bautismo", ["Todos"] + ESTADOS_BAUTISMO, key="filt_baut_dir")
 
                 df_filtrado = df_base.copy()
                 if busqueda.strip():
@@ -103,8 +102,6 @@ def mostrar_directorio():
                     ]
                 if filtro_colegio != "Todos" and "Colegio" in df_filtrado.columns:
                     df_filtrado = df_filtrado[df_filtrado["Colegio"] == filtro_colegio]
-                if filtro_grp != "Todos" and "Grupo" in df_filtrado.columns:
-                    df_filtrado = df_filtrado[df_filtrado["Grupo"] == filtro_grp]
                 if filtro_bautismo != "Todos" and "Bautismo" in df_filtrado.columns:
                     df_filtrado = df_filtrado[df_filtrado["Bautismo"] == filtro_bautismo]
 
