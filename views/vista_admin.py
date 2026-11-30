@@ -232,7 +232,7 @@ def mostrar_respaldo():
 
         if st.button("🔄 Generar Copia de Seguridad Ahora", type="primary"):
             with st.spinner("Extrayendo todas las tablas desde TiDB Cloud..."):
-                r_bk = requests.get(f"{API_URL}/api/v1/admin/backup/exportar", timeout=30)
+                r_bk = requests.get(f"{API_URL}/api/v1/admin/backup/exportar", timeout=120)
 
             if r_bk.status_code == 200:
                 backup_data = r_bk.json()

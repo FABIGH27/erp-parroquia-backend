@@ -25,17 +25,35 @@ def mostrar_asistencias():
 
     @st.fragment
     def mostrar_tabla_asistencias(tipo_filtro, etiqueta_detalle, opciones_detalle):
-        registros = api_get("/api/v1/asistencias", {"tipo": tipo_filtro})
+        nombre_slug = tipo_filtro.lower().replace(" ", "_")
+
+        # Selector de fecha arriba para filtrar directo en el servidor
+        fd1, fd2, _ = st.columns([1.2, 1.2, 2])
+        modo_fecha_tab = fd1.selectbox(
+            "Filtrar por Fecha:",
+            ["General", "Hoy", "Por fecha"],
+            key=f"modo_fecha_{nombre_slug}"
+        )
+        fecha_tab_sel = None
+        params_api = {"tipo": tipo_filtro}
+        if modo_fecha_tab == "Hoy":
+            params_api["fecha"] = ahora_peru().strftime("%Y-%m-%d")
+        elif modo_fecha_tab == "Por fecha":
+            fecha_tab_sel = fd2.date_input(
+                "Selecciona la fecha:",
+                value=ahora_peru().date(),
+                key=f"fecha_sel_{nombre_slug}"
+            )
+            params_api["fecha"] = fecha_tab_sel.strftime("%Y-%m-%d")
+
+        registros = api_get("/api/v1/asistencias", params_api)
         if registros is not None:
             if registros:
-                nombre_slug = tipo_filtro.lower().replace(" ", "_")
                 df = pd.DataFrame(registros)
 
-                # Renombrar columna 'Actividad' a 'Tema', 'Misa' o 'Actividad'
                 if "Actividad" in df.columns:
                     df = df.rename(columns={"Actividad": etiqueta_detalle})
 
-                # Filtros en fila: Buscador + Tema/Misa/Actividad + Colegio
                 f1, f2, f3 = st.columns([2, 1.2, 1.2])
                 busq_asis = f1.text_input(
                     "🔍 Buscar por DNI, nombre o fecha:",
@@ -52,21 +70,6 @@ def mostrar_asistencias():
                     key=f"filt_col_{nombre_slug}"
                 )
 
-                # Fila 2 de filtros: Fecha (General / Hoy / Por fecha)
-                fd1, fd2, _ = st.columns([1.2, 1.2, 2])
-                modo_fecha_tab = fd1.selectbox(
-                    "Filtrar por Fecha:",
-                    ["General", "Hoy", "Por fecha"],
-                    key=f"modo_fecha_{nombre_slug}"
-                )
-                fecha_tab_sel = None
-                if modo_fecha_tab == "Por fecha":
-                    fecha_tab_sel = fd2.date_input(
-                        "Selecciona la fecha:",
-                        value=ahora_peru().date(),
-                        key=f"fecha_sel_{nombre_slug}"
-                    )
-
                 df_filtrado = df.copy()
                 if busq_asis.strip():
                     q = busq_asis.strip().lower()
@@ -77,12 +80,6 @@ def mostrar_asistencias():
                     df_filtrado = df_filtrado[df_filtrado[etiqueta_detalle] == filtro_det]
                 if filtro_col != "Todos" and "Colegio" in df_filtrado.columns:
                     df_filtrado = df_filtrado[df_filtrado["Colegio"] == filtro_col]
-                if modo_fecha_tab in ("Hoy", "Por fecha") and "Fecha y Hora" in df_filtrado.columns:
-                    f_obj = ahora_peru().date() if modo_fecha_tab == "Hoy" else fecha_tab_sel
-                    f_iso = f_obj.strftime("%Y-%m-%d")
-                    df_filtrado = df_filtrado[
-                        df_filtrado["Fecha y Hora"].astype(str).str.startswith(f_iso)
-                    ]
 
                 st.caption(f"Mostrando **{len(df_filtrado)}** de **{len(df)}** asistencias.")
                 st.dataframe(df_filtrado, use_container_width=True, hide_index=True)
@@ -90,7 +87,8 @@ def mostrar_asistencias():
 
                 with st.expander("🗑️ Eliminar asistencia duplicada o errónea"):
                     opciones_asis = {
-                        f"ID {r['ID']} - {r['Catequizando']} (DNI: {r['DNI']}) | {r.get('Actividad', '-')} | {r['Fecha y Hora']}": r["ID"]
+                        f"ID {r['ID']} - {r['Catequizando']} (DNI: {r['DNI']}) | {r.get('Actividad', '-')} | {r['Fecha y Hora']}":
+                            r["ID"]
                         for r in registros
                     }
                     id_asis_sel = selector_con_buscador(
@@ -108,7 +106,7 @@ def mostrar_asistencias():
                         else:
                             st.error("No se pudo eliminar la asistencia.")
             else:
-                st.info(f"No hay asistencias registradas en {tipo_filtro}.")
+                st.info(f"No hay asistencias registradas en {tipo_filtro} para el filtro seleccionado.")
         else:
             st.error("Error al consultar las asistencias.")
 

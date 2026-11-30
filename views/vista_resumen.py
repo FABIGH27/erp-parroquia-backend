@@ -58,11 +58,8 @@ def mostrar_resumen():
             if modo_asis in ("Hoy", "Por fecha"):
                 fecha_obj = ahora_peru().date() if modo_asis == "Hoy" else fecha_asis_sel
                 fecha_iso = fecha_obj.strftime("%Y-%m-%d")
-                all_asis = api_get("/api/v1/asistencias") or []
-                total_asis_mostrar = sum(
-                    1 for a in all_asis
-                    if str(a.get("Fecha y Hora", "")).startswith(fecha_iso)
-                )
+                asis_fecha = api_get("/api/v1/asistencias", {"fecha": fecha_iso}) or []
+                total_asis_mostrar = len(asis_fecha)
                 etiqueta_asis = f"Asistencias ({'Hoy' if modo_asis == 'Hoy' else fecha_obj.strftime('%d/%m/%Y')})"
 
             col1, col2, col3 = st.columns(3)

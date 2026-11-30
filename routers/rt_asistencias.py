@@ -169,7 +169,11 @@ def registrar_asistencia(request: schemas.AsistenciaQRRequest, db: Session = Dep
 
 
 @router.get("/api/v1/asistencias", tags=["Logística y Escáner QR"])
-def listar_asistencias(tipo: str | None = None, db: Session = Depends(get_db)):
+def listar_asistencias(
+    tipo: str | None = None,
+    fecha: str | None = None,
+    db: Session = Depends(get_db)
+):
     query = (
         db.query(
             models.Asistencia.id_asis,
@@ -189,6 +193,18 @@ def listar_asistencias(tipo: str | None = None, db: Session = Depends(get_db)):
     )
     if tipo:
         query = query.filter(models.Asistencia.tipo_asistencia == tipo)
+
+    if fecha:
+        try:
+            dia_peru = datetime.strptime(fecha.strip(), "%Y-%m-%d").replace(tzinfo=PERU_TZ)
+            inicio_utc = dia_peru.astimezone(timezone.utc).replace(tzinfo=None)
+            fin_utc = (dia_peru + timedelta(days=1)).astimezone(timezone.utc).replace(tzinfo=None)
+            query = query.filter(
+                models.Asistencia.fecha_hora >= inicio_utc,
+                models.Asistencia.fecha_hora < fin_utc
+            )
+        except ValueError:
+            pass
 
     registros = query.order_by(models.Asistencia.fecha_hora.desc()).all()
     return [

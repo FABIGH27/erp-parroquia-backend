@@ -45,20 +45,23 @@ def crear_catequizando(datos: schemas.CatequizandoCreate, db: Session = Depends(
 @router.get("/api/v1/catequizandos", tags=["Gestión de Catequizandos"])
 def listar_catequizandos(db: Session = Depends(get_db)):
     jovenes = db.query(models.Catequizando).all()
+
+    asis_agg = (
+        db.query(
+            models.Asistencia.id_cateq,
+            models.Asistencia.tipo_asistencia,
+            func.count(models.Asistencia.id_asis)
+        )
+        .group_by(models.Asistencia.id_cateq, models.Asistencia.tipo_asistencia)
+        .all()
+    )
+    mapa_asis = {(r[0], r[1]): int(r[2] or 0) for r in asis_agg}
+
     resultado = []
     for j in jovenes:
-        cat = db.query(func.count(models.Asistencia.id_asis)).filter(
-            models.Asistencia.id_cateq == j.id_cateq,
-            models.Asistencia.tipo_asistencia == "Catequesis"
-        ).scalar() or 0
-        misas = db.query(func.count(models.Asistencia.id_asis)).filter(
-            models.Asistencia.id_cateq == j.id_cateq,
-            models.Asistencia.tipo_asistencia == "Misa"
-        ).scalar() or 0
-        acts = db.query(func.count(models.Asistencia.id_asis)).filter(
-            models.Asistencia.id_cateq == j.id_cateq,
-            models.Asistencia.tipo_asistencia == "Actividad Parroquial"
-        ).scalar() or 0
+        cat = mapa_asis.get((j.id_cateq, "Catequesis"), 0)
+        misas = mapa_asis.get((j.id_cateq, "Misa"), 0)
+        acts = mapa_asis.get((j.id_cateq, "Actividad Parroquial"), 0)
 
         resultado.append({
             "ID": j.id_cateq,
