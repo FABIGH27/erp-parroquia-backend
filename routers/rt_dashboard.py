@@ -1,35 +1,46 @@
 from datetime import datetime, timezone
 from typing import Any, Dict
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 import models
 from database import get_db
 from routers.rt_deps import _a_hora_peru, obtener_anio_activo
-from pydantic import BaseModel
 
 router = APIRouter()
 
 
 @router.get("/api/v1/dashboard/resumen", tags=["Dashboard"])
-def obtener_resumen_dashboard(db: Session = Depends(get_db)):
-    total_alumnos = db.query(func.count(models.Catequizando.id_cateq)).scalar() or 0
-    total_asistencias = db.query(func.count(models.Asistencia.id_asis)).scalar() or 0
-    total_recaudado = db.query(func.sum(models.Pago.monto)).scalar() or 0
+def obtener_resumen_dashboard(anio: int | None = None, db: Session = Depends(get_db)):
+    anio_obj = anio or obtener_anio_activo(db)
+
+    total_alumnos = db.query(func.count(models.Catequizando.id_cateq)).filter(
+        models.Catequizando.anio_ciclo == anio_obj
+    ).scalar() or 0
+    total_asistencias = db.query(func.count(models.Asistencia.id_asis)).filter(
+        models.Asistencia.anio_ciclo == anio_obj
+    ).scalar() or 0
+    total_recaudado = db.query(func.sum(models.Pago.monto)).filter(
+        models.Pago.anio_ciclo == anio_obj
+    ).scalar() or 0
 
     pagos_por_metodo = (
         db.query(models.Pago.metodo_pago, func.sum(models.Pago.monto))
+        .filter(models.Pago.anio_ciclo == anio_obj)
         .group_by(models.Pago.metodo_pago)
         .all()
     )
 
     expedientes_por_estado = (
         db.query(models.Expediente.estado, func.count(models.Expediente.id_exp))
+        .filter(models.Expediente.anio_ciclo == anio_obj)
         .group_by(models.Expediente.estado)
         .all()
     )
 
     return {
+        "anio": anio_obj,
         "kpis": {
             "total_catequizandos": total_alumnos,
             "total_asistencias_registradas": total_asistencias,
@@ -45,9 +56,15 @@ def obtener_resumen_dashboard(db: Session = Depends(get_db)):
 
 
 @router.get("/api/v1/dashboard/alertas", tags=["Dashboard"])
-def obtener_alertas_dashboard(db: Session = Depends(get_db)):
-    jovenes = db.query(models.Catequizando).all()
-    conceptos = db.query(models.ConceptoPago).all()
+def obtener_alertas_dashboard(anio: int | None = None, db: Session = Depends(get_db)):
+    anio_obj = anio or obtener_anio_activo(db)
+
+    jovenes = db.query(models.Catequizando).filter(
+        models.Catequizando.anio_ciclo == anio_obj
+    ).all()
+    conceptos = db.query(models.ConceptoPago).filter(
+        models.ConceptoPago.anio_ciclo == anio_obj
+    ).all()
     docs_obligatorios = db.query(models.DocumentoRequisito).filter(
         models.DocumentoRequisito.es_obligatorio == True
     ).all()
@@ -58,6 +75,7 @@ def obtener_alertas_dashboard(db: Session = Depends(get_db)):
             models.Pago.id_concepto,
             func.sum(models.Pago.monto)
         )
+        .filter(models.Pago.anio_ciclo == anio_obj)
         .group_by(models.Pago.id_cateq, models.Pago.id_concepto)
         .all()
     )
@@ -67,6 +85,8 @@ def obtener_alertas_dashboard(db: Session = Depends(get_db)):
         models.Expediente.id_cateq,
         models.Expediente.id_doc,
         models.Expediente.estado
+    ).filter(
+        models.Expediente.anio_ciclo == anio_obj
     ).all()
     mapa_exp = {(r[0], r[1]): r[2] for r in expedientes}
 
@@ -76,6 +96,7 @@ def obtener_alertas_dashboard(db: Session = Depends(get_db)):
             models.Asistencia.tipo_asistencia,
             func.count(models.Asistencia.id_asis)
         )
+        .filter(models.Asistencia.anio_ciclo == anio_obj)
         .group_by(models.Asistencia.id_cateq, models.Asistencia.tipo_asistencia)
         .all()
     )
@@ -130,6 +151,7 @@ def obtener_alertas_dashboard(db: Session = Depends(get_db)):
         })
 
     return {
+        "anio": anio_obj,
         "deudores": deudores,
         "documentos_pendientes": docs_pendientes,
         "asistencias_resumen": asistencias_resumen
@@ -173,6 +195,7 @@ def exportar_backup_completo(db: Session = Depends(get_db)):
                 "parentesco_apoderado_1": c.parentesco_apoderado_1,
                 "celular_apoderado_2": c.celular_apoderado_2,
                 "parentesco_apoderado_2": c.parentesco_apoderado_2,
+                "anio_ciclo": c.anio_ciclo,
             }
             for c in db.query(models.Catequizando).all()
         ],
@@ -180,7 +203,8 @@ def exportar_backup_completo(db: Session = Depends(get_db)):
             {
                 "id_concepto": cp.id_concepto,
                 "nombre_conc": cp.nombre_conc,
-                "monto_base": float(cp.monto_base)
+                "monto_base": float(cp.monto_base),
+                "anio_ciclo": cp.anio_ciclo,
             }
             for cp in db.query(models.ConceptoPago).all()
         ],
@@ -202,6 +226,7 @@ def exportar_backup_completo(db: Session = Depends(get_db)):
                 "tipo_asistencia": a.tipo_asistencia,
                 "detalle_evento": a.detalle_evento,
                 "metodo_registro": a.metodo_registro or "QR",
+                "anio_ciclo": a.anio_ciclo,
             }
             for a in db.query(models.Asistencia).all()
         ],
@@ -214,7 +239,8 @@ def exportar_backup_completo(db: Session = Depends(get_db)):
                 "monto": float(p.monto),
                 "codigo_boleta": p.codigo_boleta,
                 "metodo_pago": p.metodo_pago,
-                "fecha_hora": p.fecha_hora.isoformat() if p.fecha_hora else None
+                "fecha_hora": p.fecha_hora.isoformat() if p.fecha_hora else None,
+                "anio_ciclo": p.anio_ciclo,
             }
             for p in db.query(models.Pago).all()
         ],
@@ -225,7 +251,8 @@ def exportar_backup_completo(db: Session = Depends(get_db)):
                 "id_doc": e.id_doc,
                 "id_usuario": e.id_usuario,
                 "estado": e.estado,
-                "fecha_rec": e.fecha_rec.isoformat() if e.fecha_rec else None
+                "fecha_rec": e.fecha_rec.isoformat() if e.fecha_rec else None,
+                "anio_ciclo": e.anio_ciclo,
             }
             for e in db.query(models.Expediente).all()
         ]
@@ -278,8 +305,10 @@ def restaurar_backup_completo(datos: Dict[str, Any], db: Session = Depends(get_d
 
         c_cat = 0
         for c in datos.get("catequizandos", []):
+            anio_c = c.get("anio_ciclo", 2026)
             existe = db.query(models.Catequizando).filter(
-                (models.Catequizando.id_cateq == c["id_cateq"]) | (models.Catequizando.dni == c["dni"])
+                (models.Catequizando.id_cateq == c["id_cateq"]) |
+                ((models.Catequizando.dni == c["dni"]) & (models.Catequizando.anio_ciclo == anio_c))
             ).first()
             if not existe:
                 db.add(models.Catequizando(
@@ -297,6 +326,7 @@ def restaurar_backup_completo(datos: Dict[str, Any], db: Session = Depends(get_d
                     parentesco_apoderado_1=c.get("parentesco_apoderado_1"),
                     celular_apoderado_2=c.get("celular_apoderado_2"),
                     parentesco_apoderado_2=c.get("parentesco_apoderado_2"),
+                    anio_ciclo=anio_c,
                 ))
                 c_cat += 1
         db.flush()
@@ -304,15 +334,17 @@ def restaurar_backup_completo(datos: Dict[str, Any], db: Session = Depends(get_d
 
         c_conc = 0
         for cp in datos.get("conceptos_pago", []):
+            anio_cp = cp.get("anio_ciclo", 2026)
             existe = db.query(models.ConceptoPago).filter(
                 (models.ConceptoPago.id_concepto == cp["id_concepto"]) |
-                (models.ConceptoPago.nombre_conc == cp["nombre_conc"])
+                ((models.ConceptoPago.nombre_conc == cp["nombre_conc"]) & (models.ConceptoPago.anio_ciclo == anio_cp))
             ).first()
             if not existe:
                 db.add(models.ConceptoPago(
                     id_concepto=cp["id_concepto"],
                     nombre_conc=cp["nombre_conc"],
                     monto_base=cp["monto_base"],
+                    anio_ciclo=anio_cp,
                 ))
                 c_conc += 1
         db.flush()
@@ -346,6 +378,7 @@ def restaurar_backup_completo(datos: Dict[str, Any], db: Session = Depends(get_d
                     tipo_asistencia=a["tipo_asistencia"],
                     detalle_evento=a.get("detalle_evento"),
                     metodo_registro=a.get("metodo_registro") or "QR",
+                    anio_ciclo=a.get("anio_ciclo", 2026),
                 ))
                 c_asis += 1
         db.flush()
@@ -363,6 +396,7 @@ def restaurar_backup_completo(datos: Dict[str, Any], db: Session = Depends(get_d
                     codigo_boleta=p.get("codigo_boleta"),
                     metodo_pago=p["metodo_pago"],
                     fecha_hora=_parse_fecha(p.get("fecha_hora")),
+                    anio_ciclo=p.get("anio_ciclo", 2026),
                 ))
                 c_pag += 1
         db.flush()
@@ -378,6 +412,7 @@ def restaurar_backup_completo(datos: Dict[str, Any], db: Session = Depends(get_d
                     id_usuario=e.get("id_usuario"),
                     estado=e["estado"],
                     fecha_rec=_parse_fecha(e.get("fecha_rec")),
+                    anio_ciclo=e.get("anio_ciclo", 2026),
                 ))
                 c_exp += 1
         db.commit()
@@ -387,6 +422,7 @@ def restaurar_backup_completo(datos: Dict[str, Any], db: Session = Depends(get_d
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Error al restaurar backup: {str(e)}")
+
 
 class AnioActivoUpdate(BaseModel):
     anio: int

@@ -6,20 +6,26 @@ from sqlalchemy.orm import Session
 import models
 import schemas
 from database import get_db
-from routers.rt_deps import _a_hora_peru
+from routers.rt_deps import _a_hora_peru, obtener_anio_activo
 
 router = APIRouter()
 
 
 @router.post("/api/v1/catequizandos", tags=["Gestión de Catequizandos"])
 def crear_catequizando(datos: schemas.CatequizandoCreate, db: Session = Depends(get_db)):
-    existe = db.query(models.Catequizando).filter(models.Catequizando.dni == datos.dni).first()
-    if existe:
-        raise HTTPException(status_code=400, detail="Ya existe un catequizando con ese DNI.")
+    anio_actual = obtener_anio_activo(db)
+    dni_limpio = datos.dni.strip()
 
-    qr_generado = f"CAT-{datos.dni.strip()}"
+    existe = db.query(models.Catequizando).filter(
+        models.Catequizando.dni == dni_limpio,
+        models.Catequizando.anio_ciclo == anio_actual
+    ).first()
+    if existe:
+        raise HTTPException(status_code=400, detail="Ya existe un catequizando con ese DNI en este año.")
+
+    qr_generado = f"CAT-{dni_limpio}"
     nuevo = models.Catequizando(
-        dni=datos.dni.strip(),
+        dni=dni_limpio,
         nombres=datos.nombres.strip(),
         apellidos=datos.apellidos.strip(),
         qr_token=qr_generado,
@@ -30,6 +36,7 @@ def crear_catequizando(datos: schemas.CatequizandoCreate, db: Session = Depends(
         parentesco_apoderado_1=datos.parentesco_apoderado_1,
         celular_apoderado_2=datos.celular_apoderado_2,
         parentesco_apoderado_2=datos.parentesco_apoderado_2,
+        anio_ciclo=anio_actual,
     )
     db.add(nuevo)
     db.commit()
@@ -43,8 +50,12 @@ def crear_catequizando(datos: schemas.CatequizandoCreate, db: Session = Depends(
 
 
 @router.get("/api/v1/catequizandos", tags=["Gestión de Catequizandos"])
-def listar_catequizandos(db: Session = Depends(get_db)):
-    jovenes = db.query(models.Catequizando).all()
+def listar_catequizandos(anio: int | None = None, db: Session = Depends(get_db)):
+    anio_obj = anio or obtener_anio_activo(db)
+
+    jovenes = db.query(models.Catequizando).filter(
+        models.Catequizando.anio_ciclo == anio_obj
+    ).all()
 
     asis_agg = (
         db.query(
@@ -52,6 +63,7 @@ def listar_catequizandos(db: Session = Depends(get_db)):
             models.Asistencia.tipo_asistencia,
             func.count(models.Asistencia.id_asis)
         )
+        .filter(models.Asistencia.anio_ciclo == anio_obj)
         .group_by(models.Asistencia.id_cateq, models.Asistencia.tipo_asistencia)
         .all()
     )
@@ -97,10 +109,11 @@ def editar_catequizando(id_cateq: int, datos: schemas.CatequizandoUpdate, db: Se
     dni_limpio = datos.dni.strip()
     duplicado = db.query(models.Catequizando).filter(
         models.Catequizando.dni == dni_limpio,
+        models.Catequizando.anio_ciclo == alumno.anio_ciclo,
         models.Catequizando.id_cateq != id_cateq
     ).first()
     if duplicado:
-        raise HTTPException(status_code=400, detail="Ese DNI ya pertenece a otro catequizando.")
+        raise HTTPException(status_code=400, detail="Ese DNI ya pertenece a otro catequizando en este año.")
 
     alumno.dni = dni_limpio
     alumno.nombres = datos.nombres.strip()
@@ -169,7 +182,9 @@ def obtener_ficha_completa(id_cateq: int, db: Session = Depends(get_db)):
         for a in asistencias_db
     ]
 
-    conceptos = db.query(models.ConceptoPago).all()
+    conceptos = db.query(models.ConceptoPago).filter(
+        models.ConceptoPago.anio_ciclo == alumno.anio_ciclo
+    ).all()
     pagos_db = (
         db.query(
             models.Pago.id_pago,
@@ -290,6 +305,7 @@ def asignar_grupos_y_salones_masivo(
 
 @router.post("/api/v1/admin/importar/catequizandos", tags=["Gestión de Catequizandos"])
 def importar_catequizandos_masivo(lista: List[schemas.CatequizandoCreate], db: Session = Depends(get_db)):
+    anio_actual = obtener_anio_activo(db)
     creados = 0
     omitidos = 0
     for item in lista:
@@ -297,7 +313,10 @@ def importar_catequizandos_masivo(lista: List[schemas.CatequizandoCreate], db: S
         if len(dni_limpio) != 8:
             omitidos += 1
             continue
-        existe = db.query(models.Catequizando).filter(models.Catequizando.dni == dni_limpio).first()
+        existe = db.query(models.Catequizando).filter(
+            models.Catequizando.dni == dni_limpio,
+            models.Catequizando.anio_ciclo == anio_actual
+        ).first()
         if existe:
             omitidos += 1
             continue
@@ -315,6 +334,7 @@ def importar_catequizandos_masivo(lista: List[schemas.CatequizandoCreate], db: S
             parentesco_apoderado_2=(item.parentesco_apoderado_2 or "").strip() or None,
             grupo=(item.grupo or "").strip() or None,
             salon=(item.salon or "").strip() or None,
+            anio_ciclo=anio_actual,
         )
         db.add(nuevo)
         creados += 1

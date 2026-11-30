@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 import models
 import schemas
 from database import get_db
-from routers.rt_deps import _a_hora_peru, requerir_rol_tesoreria
+from routers.rt_deps import _a_hora_peru, obtener_anio_activo, requerir_rol_tesoreria
 
 router = APIRouter()
 
@@ -20,15 +20,18 @@ def obtener_balance_caja(usuario_actual: models.Usuario = Depends(requerir_rol_t
 
 @router.post("/api/v1/tesoreria/conceptos", tags=["Tesorería"])
 def crear_concepto(concepto: schemas.ConceptoPagoCreate, db: Session = Depends(get_db)):
+    anio_actual = obtener_anio_activo(db)
     existe = db.query(models.ConceptoPago).filter(
-        models.ConceptoPago.nombre_conc == concepto.nombre_conc
+        models.ConceptoPago.nombre_conc == concepto.nombre_conc,
+        models.ConceptoPago.anio_ciclo == anio_actual
     ).first()
     if existe:
-        raise HTTPException(status_code=400, detail="Ese concepto de pago ya existe")
+        raise HTTPException(status_code=400, detail="Ese concepto de pago ya existe en este año")
 
     nuevo = models.ConceptoPago(
         nombre_conc=concepto.nombre_conc,
-        monto_base=concepto.monto_base
+        monto_base=concepto.monto_base,
+        anio_ciclo=anio_actual
     )
     db.add(nuevo)
     db.commit()
@@ -37,17 +40,22 @@ def crear_concepto(concepto: schemas.ConceptoPagoCreate, db: Session = Depends(g
 
 
 @router.get("/api/v1/tesoreria/conceptos", tags=["Tesorería"])
-def listar_conceptos(db: Session = Depends(get_db)):
-    return db.query(models.ConceptoPago).all()
+def listar_conceptos(anio: int | None = None, db: Session = Depends(get_db)):
+    anio_obj = anio or obtener_anio_activo(db)
+    return db.query(models.ConceptoPago).filter(
+        models.ConceptoPago.anio_ciclo == anio_obj
+    ).all()
 
 
 @router.post("/api/v1/tesoreria/pagos", tags=["Tesorería"])
 def registrar_pago(pago: schemas.PagoCreate, db: Session = Depends(get_db)):
+    anio_actual = obtener_anio_activo(db)
     alumno = db.query(models.Catequizando).filter(
-        models.Catequizando.dni == pago.dni_catequizando
+        models.Catequizando.dni == pago.dni_catequizando,
+        models.Catequizando.anio_ciclo == anio_actual
     ).first()
     if not alumno:
-        raise HTTPException(status_code=404, detail="Catequizando no encontrado con ese DNI")
+        raise HTTPException(status_code=404, detail="Catequizando no encontrado con ese DNI en este año")
 
     concepto = db.query(models.ConceptoPago).filter(
         models.ConceptoPago.id_concepto == pago.id_concepto
@@ -63,7 +71,8 @@ def registrar_pago(pago: schemas.PagoCreate, db: Session = Depends(get_db)):
         id_concepto=concepto.id_concepto,
         monto=monto_final,
         codigo_boleta=(pago.codigo_boleta or "").strip() or None,
-        metodo_pago=pago.metodo_pago
+        metodo_pago=pago.metodo_pago,
+        anio_ciclo=anio_actual
     )
     db.add(nuevo_pago)
     db.commit()
@@ -82,7 +91,9 @@ def registrar_pago(pago: schemas.PagoCreate, db: Session = Depends(get_db)):
 
 
 @router.get("/api/v1/tesoreria/pagos", tags=["Tesorería"])
-def listar_pagos(db: Session = Depends(get_db)):
+def listar_pagos(anio: int | None = None, db: Session = Depends(get_db)):
+    anio_obj = anio or obtener_anio_activo(db)
+
     registros = (
         db.query(
             models.Pago.id_pago,
@@ -101,11 +112,14 @@ def listar_pagos(db: Session = Depends(get_db)):
         .join(models.Catequizando, models.Pago.id_cateq == models.Catequizando.id_cateq)
         .join(models.ConceptoPago, models.Pago.id_concepto == models.ConceptoPago.id_concepto)
         .outerjoin(models.Usuario, models.Pago.id_usuario == models.Usuario.id_usuario)
+        .filter(models.Pago.anio_ciclo == anio_obj)
         .order_by(models.Pago.fecha_hora.desc())
         .all()
     )
 
-    total = db.query(func.sum(models.Pago.monto)).scalar() or 0
+    total = db.query(func.sum(models.Pago.monto)).filter(
+        models.Pago.anio_ciclo == anio_obj
+    ).scalar() or 0
 
     return {
         "total_recaudado": float(total),

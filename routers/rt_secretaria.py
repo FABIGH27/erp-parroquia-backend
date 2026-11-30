@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 import models
 import schemas
 from database import get_db
+from routers.rt_deps import obtener_anio_activo
 
 router = APIRouter()
 
@@ -51,11 +52,13 @@ def eliminar_documento_requisito(id_doc: int, db: Session = Depends(get_db)):
 
 @router.post("/api/v1/secretaria/expedientes", tags=["Secretaría"])
 def registrar_o_actualizar_expediente(exp: schemas.ExpedienteCreate, db: Session = Depends(get_db)):
+    anio_actual = obtener_anio_activo(db)
     alumno = db.query(models.Catequizando).filter(
-        models.Catequizando.dni == exp.dni_catequizando
+        models.Catequizando.dni == exp.dni_catequizando,
+        models.Catequizando.anio_ciclo == anio_actual
     ).first()
     if not alumno:
-        raise HTTPException(status_code=404, detail="Catequizando no encontrado con ese DNI")
+        raise HTTPException(status_code=404, detail="Catequizando no encontrado con ese DNI en este año")
 
     documento = db.query(models.DocumentoRequisito).filter(
         models.DocumentoRequisito.id_doc == exp.id_doc
@@ -81,7 +84,8 @@ def registrar_o_actualizar_expediente(exp: schemas.ExpedienteCreate, db: Session
             id_doc=documento.id_doc,
             id_usuario=exp.id_usuario,
             estado=exp.estado,
-            fecha_rec=fecha_recepcion
+            fecha_rec=fecha_recepcion,
+            anio_ciclo=anio_actual
         )
         db.add(registro)
         accion = "registrado"
@@ -99,10 +103,14 @@ def registrar_o_actualizar_expediente(exp: schemas.ExpedienteCreate, db: Session
 
 
 @router.get("/api/v1/secretaria/expedientes/{dni}", tags=["Secretaría"])
-def consultar_expediente_alumno(dni: str, db: Session = Depends(get_db)):
-    alumno = db.query(models.Catequizando).filter(models.Catequizando.dni == dni).first()
+def consultar_expediente_alumno(dni: str, anio: int | None = None, db: Session = Depends(get_db)):
+    anio_obj = anio or obtener_anio_activo(db)
+    alumno = db.query(models.Catequizando).filter(
+        models.Catequizando.dni == dni,
+        models.Catequizando.anio_ciclo == anio_obj
+    ).first()
     if not alumno:
-        raise HTTPException(status_code=404, detail="Catequizando no encontrado")
+        raise HTTPException(status_code=404, detail="Catequizando no encontrado en este año")
 
     registros = (
         db.query(

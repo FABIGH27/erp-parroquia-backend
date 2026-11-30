@@ -2,14 +2,13 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.responses import JSONResponse
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 import models
 import schemas
 import security
 from database import get_db
-from routers.rt_deps import PERU_TZ, _a_hora_peru
+from routers.rt_deps import PERU_TZ, _a_hora_peru, obtener_anio_activo
 
 router = APIRouter()
 
@@ -29,6 +28,7 @@ def _guardar_historial(
     metodo_registro: str = "QR",
     fue_offline: bool = False,
     fecha_hora: datetime | None = None,
+    anio_ciclo: int | None = None,
     hacer_commit: bool = True,
 ):
     reg = models.HistorialEscaneo(
@@ -44,6 +44,7 @@ def _guardar_historial(
         metodo_registro=metodo_registro,
         fue_offline=fue_offline,
         fecha_hora=fecha_hora or datetime.utcnow(),
+        anio_ciclo=anio_ciclo or obtener_anio_activo(db),
     )
     db.add(reg)
     if hacer_commit:
@@ -57,6 +58,7 @@ def health_check():
 
 @router.post("/api/v1/asistencia", tags=["Logística y Escáner QR"])
 def registrar_asistencia(request: schemas.AsistenciaQRRequest, db: Session = Depends(get_db)):
+    anio_actual = obtener_anio_activo(db)
     identificador = (request.qr_token or request.dni or "-").strip()
     metodo_final = "Manual" if request.metodo_registro.strip().lower() == "manual" else "QR"
 
@@ -92,6 +94,7 @@ def registrar_asistencia(request: schemas.AsistenciaQRRequest, db: Session = Dep
                 motivo="Código de servicio vencido o revocado.",
                 metodo_registro=metodo_final,
                 fecha_hora=fecha_registro,
+                anio_ciclo=anio_actual,
             )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -103,12 +106,18 @@ def registrar_asistencia(request: schemas.AsistenciaQRRequest, db: Session = Dep
         tipo_final = request.tipo_asistencia
         detalle_final = request.detalle_evento
 
-    # 2. Buscar catequizando
+    # 2. Buscar catequizando en el ciclo activo
     alumno = None
     if request.qr_token:
-        alumno = db.query(models.Catequizando).filter(models.Catequizando.qr_token == request.qr_token.strip()).first()
+        alumno = db.query(models.Catequizando).filter(
+            models.Catequizando.qr_token == request.qr_token.strip(),
+            models.Catequizando.anio_ciclo == anio_actual
+        ).first()
     elif request.dni:
-        alumno = db.query(models.Catequizando).filter(models.Catequizando.dni == request.dni.strip()).first()
+        alumno = db.query(models.Catequizando).filter(
+            models.Catequizando.dni == request.dni.strip(),
+            models.Catequizando.anio_ciclo == anio_actual
+        ).first()
 
     if not alumno:
         _guardar_historial(
@@ -121,9 +130,10 @@ def registrar_asistencia(request: schemas.AsistenciaQRRequest, db: Session = Dep
             tipo_asistencia=tipo_final,
             detalle_evento=detalle_final,
             resultado="No encontrado",
-            motivo="Código QR o DNI no registrado en el directorio.",
+            motivo="Código QR o DNI no registrado en el directorio del ciclo activo.",
             metodo_registro=metodo_final,
             fecha_hora=fecha_registro,
+            anio_ciclo=anio_actual,
         )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -155,6 +165,7 @@ def registrar_asistencia(request: schemas.AsistenciaQRRequest, db: Session = Dep
                 motivo=motivo_col,
                 metodo_registro=metodo_final,
                 fecha_hora=fecha_registro,
+                anio_ciclo=anio_actual,
             )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -183,6 +194,7 @@ def registrar_asistencia(request: schemas.AsistenciaQRRequest, db: Session = Dep
             motivo=f"Ya tenía asistencia hoy en {tipo_final} ({detalle_final or '-'}).",
             metodo_registro=metodo_final,
             fecha_hora=fecha_registro,
+            anio_ciclo=anio_actual,
         )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -207,7 +219,8 @@ def registrar_asistencia(request: schemas.AsistenciaQRRequest, db: Session = Dep
         detalle_evento=detalle_final,
         estado=estado_asis,
         metodo_registro=metodo_final,
-        fecha_hora=fecha_registro
+        fecha_hora=fecha_registro,
+        anio_ciclo=anio_actual,
     )
     db.add(nueva_asistencia)
 
@@ -224,6 +237,7 @@ def registrar_asistencia(request: schemas.AsistenciaQRRequest, db: Session = Dep
         motivo="Asistencia registrada correctamente.",
         metodo_registro=metodo_final,
         fecha_hora=fecha_registro,
+        anio_ciclo=anio_actual,
         hacer_commit=False,
     )
     db.commit()
@@ -246,7 +260,9 @@ def registrar_asistencia(request: schemas.AsistenciaQRRequest, db: Session = Dep
             if d.id_doc not in entregados:
                 alertas_pendientes.append(f"Falta {d.nombre_doc}")
 
-    conceptos = db.query(models.ConceptoPago).all()
+    conceptos = db.query(models.ConceptoPago).filter(
+        models.ConceptoPago.anio_ciclo == anio_actual
+    ).all()
     if conceptos:
         pagos_alumno = dict(
             db.query(models.Pago.id_concepto, func.sum(models.Pago.monto))
@@ -278,8 +294,10 @@ def registrar_asistencia(request: schemas.AsistenciaQRRequest, db: Session = Dep
 def listar_asistencias(
     tipo: str | None = None,
     fecha: str | None = None,
+    anio: int | None = None,
     db: Session = Depends(get_db)
 ):
+    anio_obj = anio or obtener_anio_activo(db)
     query = (
         db.query(
             models.Asistencia.id_asis,
@@ -296,6 +314,7 @@ def listar_asistencias(
         )
         .join(models.Catequizando, models.Asistencia.id_cateq == models.Catequizando.id_cateq)
         .outerjoin(models.Usuario, models.Asistencia.id_usuario == models.Usuario.id_usuario)
+        .filter(models.Asistencia.anio_ciclo == anio_obj)
     )
     if tipo:
         query = query.filter(models.Asistencia.tipo_asistencia == tipo)
@@ -345,8 +364,10 @@ def listar_historial_escaneos(
     fecha: str | None = None,
     id_usuario: int | None = None,
     resultado: str | None = None,
+    anio: int | None = None,
     db: Session = Depends(get_db),
 ):
+    anio_obj = anio or obtener_anio_activo(db)
     query = (
         db.query(
             models.HistorialEscaneo.id_hist,
@@ -364,6 +385,7 @@ def listar_historial_escaneos(
             models.HistorialEscaneo.fecha_hora,
         )
         .outerjoin(models.Usuario, models.HistorialEscaneo.id_usuario == models.Usuario.id_usuario)
+        .filter(models.HistorialEscaneo.anio_ciclo == anio_obj)
     )
 
     if fecha:
@@ -417,7 +439,8 @@ def crear_codigo_servicio(datos: schemas.CodigoServicioCreate, db: Session = Dep
         colegio_permitido=datos.colegio_permitido or "Todos",
         hora_limite_tardanza=datos.hora_limite_tardanza or None,
         expira_en=expira,
-        activo=True
+        activo=True,
+        anio_ciclo=obtener_anio_activo(db),
     )
     db.add(nuevo)
     db.commit()
@@ -434,9 +457,16 @@ def crear_codigo_servicio(datos: schemas.CodigoServicioCreate, db: Session = Dep
 
 
 @router.get("/api/v1/admin/codigos-servicio", tags=["Móvil APK"])
-def listar_codigos_servicio(db: Session = Depends(get_db)):
+def listar_codigos_servicio(anio: int | None = None, db: Session = Depends(get_db)):
+    anio_obj = anio or obtener_anio_activo(db)
     ahora = datetime.utcnow()
-    codigos = db.query(models.CodigoServicio).order_by(models.CodigoServicio.id_codigo.desc()).limit(30).all()
+    codigos = (
+        db.query(models.CodigoServicio)
+        .filter(models.CodigoServicio.anio_ciclo == anio_obj)
+        .order_by(models.CodigoServicio.id_codigo.desc())
+        .limit(30)
+        .all()
+    )
     resultado = []
     for c in codigos:
         if not c.activo:
@@ -538,8 +568,10 @@ def login_movil_con_codigo(req: schemas.LoginMovilRequest, db: Session = Depends
 
 @router.get("/api/v1/movil/catequizandos/buscar", tags=["Móvil APK"])
 def buscar_catequizando_movil(q: str, db: Session = Depends(get_db)):
+    anio_actual = obtener_anio_activo(db)
     termino = f"%{q.strip()}%"
     resultados = db.query(models.Catequizando).filter(
+        models.Catequizando.anio_ciclo == anio_actual,
         (models.Catequizando.dni.ilike(termino)) |
         (models.Catequizando.nombres.ilike(termino)) |
         (models.Catequizando.apellidos.ilike(termino))
@@ -559,19 +591,27 @@ def buscar_catequizando_movil(q: str, db: Session = Depends(get_db)):
 @router.get("/api/v1/movil/padron-offline", tags=["Móvil APK"])
 def descargar_padron_offline(db: Session = Depends(get_db)):
     """
-    Descarga ligera del directorio incluyendo alertas de bautismo,
+    Descarga ligera del directorio del año activo incluyendo alertas de bautismo,
     documentos obligatorios faltantes y deudas para validar sin internet.
     """
-    jovenes = db.query(models.Catequizando).all()
+    anio_actual = obtener_anio_activo(db)
+    jovenes = db.query(models.Catequizando).filter(
+        models.Catequizando.anio_ciclo == anio_actual
+    ).all()
     docs_oblig = db.query(models.DocumentoRequisito).filter(
         models.DocumentoRequisito.es_obligatorio == True
     ).all()
-    conceptos = db.query(models.ConceptoPago).all()
+    conceptos = db.query(models.ConceptoPago).filter(
+        models.ConceptoPago.anio_ciclo == anio_actual
+    ).all()
 
     entregados_rows = db.query(
         models.Expediente.id_cateq,
         models.Expediente.id_doc
-    ).filter(models.Expediente.estado == "Entregado").all()
+    ).filter(
+        models.Expediente.estado == "Entregado",
+        models.Expediente.anio_ciclo == anio_actual
+    ).all()
     mapa_entregados = {(r[0], r[1]) for r in entregados_rows}
 
     pagos_rows = (
@@ -580,6 +620,7 @@ def descargar_padron_offline(db: Session = Depends(get_db)):
             models.Pago.id_concepto,
             func.sum(models.Pago.monto)
         )
+        .filter(models.Pago.anio_ciclo == anio_actual)
         .group_by(models.Pago.id_cateq, models.Pago.id_concepto)
         .all()
     )
@@ -610,6 +651,7 @@ def descargar_padron_offline(db: Session = Depends(get_db)):
         })
 
     return {
+        "anio": anio_actual,
         "total": len(lista_out),
         "actualizado_peru": _a_hora_peru(datetime.utcnow()),
         "catequizandos": lista_out,
@@ -626,6 +668,7 @@ def registrar_asistencias_lote(
     - En tabla asistencias: solo inserta registros válidos y SIN duplicados.
     - En tabla historial_escaneos: guarda TODOS los intentos para auditoría.
     """
+    anio_actual = obtener_anio_activo(db)
     registrados = 0
     duplicados = 0
     rechazados = 0
@@ -669,6 +712,7 @@ def registrar_asistencias_lote(
                     metodo_registro=metodo_final,
                     fue_offline=True,
                     fecha_hora=fecha_registro,
+                    anio_ciclo=anio_actual,
                     hacer_commit=False,
                 )
                 detalles.append({"identificador": identificador, "resultado": "rechazado", "motivo": motivo})
@@ -682,16 +726,18 @@ def registrar_asistencias_lote(
         alumno = None
         if req.qr_token:
             alumno = db.query(models.Catequizando).filter(
-                models.Catequizando.qr_token == req.qr_token.strip()
+                models.Catequizando.qr_token == req.qr_token.strip(),
+                models.Catequizando.anio_ciclo == anio_actual
             ).first()
         elif req.dni:
             alumno = db.query(models.Catequizando).filter(
-                models.Catequizando.dni == req.dni.strip()
+                models.Catequizando.dni == req.dni.strip(),
+                models.Catequizando.anio_ciclo == anio_actual
             ).first()
 
         if not alumno:
             rechazados += 1
-            motivo = "QR o DNI no encontrado en el directorio."
+            motivo = "QR o DNI no encontrado en el directorio del ciclo activo."
             _guardar_historial(
                 db,
                 id_usuario=req.id_usuario,
@@ -706,6 +752,7 @@ def registrar_asistencias_lote(
                 metodo_registro=metodo_final,
                 fue_offline=True,
                 fecha_hora=fecha_registro,
+                anio_ciclo=anio_actual,
                 hacer_commit=False,
             )
             detalles.append({"identificador": identificador, "resultado": "rechazado", "motivo": motivo})
@@ -737,6 +784,7 @@ def registrar_asistencias_lote(
                     metodo_registro=metodo_final,
                     fue_offline=True,
                     fecha_hora=fecha_registro,
+                    anio_ciclo=anio_actual,
                     hacer_commit=False,
                 )
                 detalles.append({"identificador": alumno.dni, "alumno": nombre_alumno, "resultado": "rechazado", "motivo": motivo})
@@ -766,6 +814,7 @@ def registrar_asistencias_lote(
                 metodo_registro=metodo_final,
                 fue_offline=True,
                 fecha_hora=fecha_registro,
+                anio_ciclo=anio_actual,
                 hacer_commit=False,
             )
             detalles.append({"identificador": alumno.dni, "alumno": nombre_alumno, "resultado": "duplicado", "motivo": motivo})
@@ -788,7 +837,8 @@ def registrar_asistencias_lote(
             detalle_evento=detalle_final,
             estado=estado_asis,
             metodo_registro=metodo_final,
-            fecha_hora=fecha_registro
+            fecha_hora=fecha_registro,
+            anio_ciclo=anio_actual,
         )
         db.add(nueva)
         _guardar_historial(
@@ -805,6 +855,7 @@ def registrar_asistencias_lote(
             metodo_registro=metodo_final,
             fue_offline=True,
             fecha_hora=fecha_registro,
+            anio_ciclo=anio_actual,
             hacer_commit=False,
         )
         db.flush()
