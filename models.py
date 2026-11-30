@@ -46,6 +46,7 @@ class Catequizando(Base):
     parentesco_apoderado_2 = Column(String(40), nullable=True)
     grupo = Column(String(20), nullable=True)  # Ej: "Grupo A", "Grupo B", "Grupo C", "Grupo D"
     salon = Column(String(20), nullable=True)  # Ej: "Salón 1", "Salón 2", "Salón 3", "Salón 4"
+    anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
 
 
 class Asistencia(Base):
@@ -67,6 +68,7 @@ class Asistencia(Base):
     detalle_evento = Column(String(100), nullable=True)
 
     metodo_registro = Column(String(20), default="QR")  # "QR" o "Manual"
+    anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
 
 class ConceptoPago(Base):
     __tablename__ = "conceptos_pago"
@@ -74,6 +76,7 @@ class ConceptoPago(Base):
     id_concepto = Column(Integer, primary_key=True, autoincrement=True)
     nombre_conc = Column(String(100), unique=True, nullable=False)
     monto_base = Column(Numeric(10, 2), nullable=False)
+    anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
 
 
 class Pago(Base):
@@ -87,6 +90,7 @@ class Pago(Base):
     codigo_boleta = Column(String(50), nullable=True)
     metodo_pago = Column(Enum("Efectivo", "Yape", "Transferencia"), nullable=False)
     fecha_hora = Column(TIMESTAMP, server_default=func.now())
+    anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
 
 class DocumentoRequisito(Base):
     __tablename__ = "documentos_requisito"
@@ -105,6 +109,7 @@ class Expediente(Base):
     id_usuario = Column(Integer, ForeignKey("usuarios.id_usuario", ondelete="RESTRICT"), nullable=False)
     estado = Column(Enum("Entregado", "Pendiente", "Observado"), nullable=False)
     fecha_rec = Column(TIMESTAMP, nullable=True, default=None)
+    anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
 
 class ClaveTemporal(Base):
     __tablename__ = "claves_temporales"
@@ -127,6 +132,7 @@ class CodigoServicio(Base):
     expira_en = Column(DateTime, nullable=False)
     activo = Column(Boolean, default=True)
     colegio_permitido = Column(String(60), default="Todos")  # "Todos" o un colegio específico
+    anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
 
 class HistorialEscaneo(Base):
     __tablename__ = "historial_escaneos"
@@ -144,3 +150,10 @@ class HistorialEscaneo(Base):
     metodo_registro = Column(String(20), default="QR")
     fue_offline = Column(Boolean, default=False)
     fecha_hora = Column(DateTime, default=datetime.utcnow)
+    anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
+
+class ConfiguracionSistema(Base):
+    __tablename__ = "configuracion_sistema"
+
+    clave = Column(String(50), primary_key=True)
+    valor = Column(String(100), nullable=False)

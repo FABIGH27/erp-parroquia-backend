@@ -5,7 +5,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 import models
 from database import get_db
-from routers.rt_deps import _a_hora_peru
+from routers.rt_deps import _a_hora_peru, obtener_anio_activo
+from pydantic import BaseModel
 
 router = APIRouter()
 
@@ -386,3 +387,37 @@ def restaurar_backup_completo(datos: Dict[str, Any], db: Session = Depends(get_d
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Error al restaurar backup: {str(e)}")
+
+class AnioActivoUpdate(BaseModel):
+    anio: int
+
+
+@router.get("/api/v1/admin/ciclos", tags=["Seguridad y Accesos"])
+def listar_ciclos_disponibles(db: Session = Depends(get_db)):
+    anio_activo = obtener_anio_activo(db)
+    anios_db = {
+        r[0]
+        for r in db.query(models.Catequizando.anio_ciclo).distinct().all()
+        if r[0] is not None
+    }
+    anios_db.add(anio_activo)
+    return {
+        "anio_activo": anio_activo,
+        "anios_disponibles": sorted(anios_db, reverse=True),
+    }
+
+
+@router.put("/api/v1/admin/anio-activo", tags=["Seguridad y Accesos"])
+def actualizar_anio_activo(datos: AnioActivoUpdate, db: Session = Depends(get_db)):
+    if datos.anio < 2024 or datos.anio > 2100:
+        raise HTTPException(status_code=400, detail="Año de ciclo no válido.")
+
+    cfg = db.query(models.ConfiguracionSistema).filter(
+        models.ConfiguracionSistema.clave == "anio_activo"
+    ).first()
+    if cfg:
+        cfg.valor = str(datos.anio)
+    else:
+        db.add(models.ConfiguracionSistema(clave="anio_activo", valor=str(datos.anio)))
+    db.commit()
+    return {"mensaje": f"Año operativo actualizado a {datos.anio}", "anio_activo": datos.anio}

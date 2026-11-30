@@ -21,6 +21,13 @@ with engine.connect() as conn:
         "ALTER TABLE codigos_servicio ADD COLUMN colegio_permitido VARCHAR(60) DEFAULT 'Todos'",
         "ALTER TABLE catequizandos ADD COLUMN grupo VARCHAR(20) NULL",
         "ALTER TABLE catequizandos ADD COLUMN salon VARCHAR(20) NULL",
+        "ALTER TABLE catequizandos ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
+        "ALTER TABLE asistencias ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
+        "ALTER TABLE conceptos_pago ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
+        "ALTER TABLE pagos ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
+        "ALTER TABLE expedientes ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
+        "ALTER TABLE codigos_servicio ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
+        "ALTER TABLE historial_escaneos ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
     ]
     for sql in nuevas_cols:
         try:

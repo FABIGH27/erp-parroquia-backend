@@ -47,3 +47,20 @@ def requerir_rol_tesoreria(usuario: models.Usuario = Depends(obtener_usuario_act
             detail="Operación denegada: Privilegios insuficientes"
         )
     return usuario
+
+ANIO_DEFAULT = 2026
+
+
+def obtener_anio_activo(db: Session) -> int:
+    cfg = db.query(models.ConfiguracionSistema).filter(
+        models.ConfiguracionSistema.clave == "anio_activo"
+    ).first()
+    if not cfg:
+        cfg = models.ConfiguracionSistema(clave="anio_activo", valor=str(ANIO_DEFAULT))
+        db.add(cfg)
+        db.commit()
+        return ANIO_DEFAULT
+    try:
+        return int(cfg.valor)
+    except ValueError:
+        return ANIO_DEFAULT
