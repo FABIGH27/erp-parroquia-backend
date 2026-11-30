@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, DateTime, BigInteger, Numeric, Enum, TIMESTAMP, func
+from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, DateTime, BigInteger, Numeric, Enum, TIMESTAMP
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 from database import Base
@@ -127,3 +127,20 @@ class CodigoServicio(Base):
     expira_en = Column(DateTime, nullable=False)
     activo = Column(Boolean, default=True)
     colegio_permitido = Column(String(60), default="Todos")  # "Todos" o un colegio específico
+
+class HistorialEscaneo(Base):
+    __tablename__ = "historial_escaneos"
+
+    id_hist = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    id_usuario = Column(Integer, ForeignKey("usuarios.id_usuario"), nullable=True)
+    codigo_servicio = Column(String(30), nullable=True)
+    identificador = Column(String(60), nullable=False)
+    nombre_alumno = Column(String(120), nullable=True)
+    colegio_alumno = Column(String(60), nullable=True)
+    tipo_asistencia = Column(String(40), nullable=True)
+    detalle_evento = Column(String(60), nullable=True)
+    resultado = Column(String(30), nullable=False)  # Registrado, Tardanza, Duplicado, Bloqueado - Colegio, No encontrado, Codigo invalido
+    motivo = Column(String(200), nullable=True)
+    metodo_registro = Column(String(20), default="QR")
+    fue_offline = Column(Boolean, default=False)
+    fecha_hora = Column(DateTime, default=datetime.utcnow)

@@ -21,7 +21,23 @@ def mostrar_asistencias():
         "assets/llama.jpg",
     )
 
-    tab1, tab2, tab3 = st.tabs(["📖 Catequesis (26 Temas)", "⛪ Misas (30 Misas)", "🎉 Actividades Parroquiales"])
+    rol_actual = st.session_state.get("admin_rol", "").strip().lower()
+    es_admin = rol_actual in ["administrador", "admin", "coordinador"]
+
+    if es_admin:
+        tab1, tab2, tab3, tab4 = st.tabs([
+            "📖 Catequesis (26 Temas)",
+            "⛪ Misas (30 Misas)",
+            "🎉 Actividades Parroquiales",
+            "🕵️ Auditoría de Escaneos",
+        ])
+    else:
+        tab1, tab2, tab3 = st.tabs([
+            "📖 Catequesis (26 Temas)",
+            "⛪ Misas (30 Misas)",
+            "🎉 Actividades Parroquiales",
+        ])
+        tab4 = None
 
     @st.fragment
     def mostrar_tabla_asistencias(tipo_filtro, etiqueta_detalle, opciones_detalle):
@@ -116,3 +132,44 @@ def mostrar_asistencias():
         mostrar_tabla_asistencias("Misa", "Misa", MISAS_ANUALES)
     with tab3:
         mostrar_tabla_asistencias("Actividad Parroquial", "Actividad", ACTIVIDADES_PARROQUIALES)
+
+    if tab4 is not None:
+        with tab4:
+            st.caption(
+                "Registro completo de todos los escaneos (válidos, tardanzas, duplicados y bloqueados por colegio) agrupable por catequista.")
+
+            h1, h2, h3 = st.columns([1.2, 1.2, 1.6])
+            modo_fecha_h = h1.selectbox("Fecha:", ["Hoy", "Por fecha", "Todas"], key="aud_modo_fecha")
+            params_aud = {}
+            if modo_fecha_h == "Hoy":
+                params_aud["fecha"] = ahora_peru().strftime("%Y-%m-%d")
+            elif modo_fecha_h == "Por fecha":
+                f_aud = h2.date_input("Selecciona la fecha:", value=ahora_peru().date(), key="aud_fecha_sel")
+                params_aud["fecha"] = f_aud.strftime("%Y-%m-%d")
+
+            hist_data = api_get("/api/v1/admin/historial-escaneos", params_aud)
+            if hist_data:
+                df_h = pd.DataFrame(hist_data)
+
+                c_f1, c_f2, c_f3 = st.columns(3)
+                catequistas_unicos = ["Todos"] + sorted(df_h["Catequista"].unique().tolist())
+                resultados_unicos = ["Todos"] + sorted(df_h["Resultado"].unique().tolist())
+
+                f_cat_h = c_f1.selectbox("Filtrar por Catequista:", catequistas_unicos, key="aud_filt_cat")
+                f_res_h = c_f2.selectbox("Filtrar por Resultado:", resultados_unicos, key="aud_filt_res")
+                busq_h = c_f3.text_input("🔍 Buscar DNI, nombre o código:", key="aud_busq")
+
+                df_hf = df_h.copy()
+                if f_cat_h != "Todos":
+                    df_hf = df_hf[df_hf["Catequista"] == f_cat_h]
+                if f_res_h != "Todos":
+                    df_hf = df_hf[df_hf["Resultado"] == f_res_h]
+                if busq_h.strip():
+                    q = busq_h.strip().lower()
+                    df_hf = df_hf[df_hf.apply(lambda r: q in r.astype(str).str.lower().to_string(), axis=1)]
+
+                st.caption(f"Mostrando **{len(df_hf)}** de **{len(df_h)}** eventos auditados.")
+                st.dataframe(df_hf, use_container_width=True, hide_index=True)
+                mostrar_botones_exportacion(df_hf, "auditoria_escaneos", "Auditoria de Escaneos por Catequista")
+            else:
+                st.info("No hay escaneos auditados para el filtro seleccionado.")
