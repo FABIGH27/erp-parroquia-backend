@@ -178,20 +178,27 @@ def aplicar_estilo_franciscano():
         border-color: #9C6644 !important;
         color: #F5EFE6 !important;
     }
-    [data-testid="stSidebar"] [data-baseweb="select"] svg,
-    [data-testid="stSidebar"] [data-testid="stNumberInputStepDown"],
-    [data-testid="stSidebar"] [data-testid="stNumberInputStepUp"] {
+    /* Fix completo para Expander, Selectbox y NumberInput en Sidebar */
+    [data-testid="stSidebar"] [data-testid="stExpander"] summary,
+    [data-testid="stSidebar"] [data-testid="stExpander"] summary:hover {
         background-color: #3E2C22 !important;
         color: #F5EFE6 !important;
-        fill: #F5EFE6 !important;
+        border-radius: 12px !important;
     }
-        /* Fix del recuadro derecho de la flecha en Selectbox del Sidebar */
-    [data-testid="stSidebar"] [data-baseweb="select"] div,
-    [data-testid="stSidebar"] [data-baseweb="select"] span {
-        background-color: #2B1E17 !important;
+    [data-testid="stSidebar"] [data-testid="stExpander"] summary svg {
+        fill: #F5EFE6 !important;
         color: #F5EFE6 !important;
     }
-    [data-testid="stSidebar"] [data-baseweb="select"] svg {
+    [data-testid="stSidebar"] [data-testid="stSelectbox"] div,
+    [data-testid="stSidebar"] [data-testid="stSelectbox"] button,
+    [data-testid="stSidebar"] [data-testid="stNumberInput"] div,
+    [data-testid="stSidebar"] [data-testid="stNumberInput"] button {
+        background-color: #2B1E17 !important;
+        color: #F5EFE6 !important;
+        border-color: #9C6644 !important;
+    }
+    [data-testid="stSidebar"] [data-testid="stSelectbox"] svg,
+    [data-testid="stSidebar"] [data-testid="stNumberInput"] svg {
         background-color: transparent !important;
         fill: #F5EFE6 !important;
         color: #F5EFE6 !important;
