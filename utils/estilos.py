@@ -185,6 +185,17 @@ def aplicar_estilo_franciscano():
         color: #F5EFE6 !important;
         fill: #F5EFE6 !important;
     }
+        /* Fix del recuadro derecho de la flecha en Selectbox del Sidebar */
+    [data-testid="stSidebar"] [data-baseweb="select"] div,
+    [data-testid="stSidebar"] [data-baseweb="select"] span {
+        background-color: #2B1E17 !important;
+        color: #F5EFE6 !important;
+    }
+    [data-testid="stSidebar"] [data-baseweb="select"] svg {
+        background-color: transparent !important;
+        fill: #F5EFE6 !important;
+        color: #F5EFE6 !important;
+    }
     </style>
     """, unsafe_allow_html=True)
 
