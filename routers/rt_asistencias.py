@@ -9,6 +9,7 @@ import schemas
 import security
 from database import get_db
 from routers.rt_deps import PERU_TZ, _a_hora_peru
+from typing import List
 
 router = APIRouter()
 
@@ -384,3 +385,183 @@ def buscar_catequizando_movil(q: str, db: Session = Depends(get_db)):
         }
         for c in resultados
     ]
+
+@router.get("/api/v1/movil/padron-offline", tags=["Móvil APK"])
+def descargar_padron_offline(db: Session = Depends(get_db)):
+    """
+    Devuelve una versión ligera del directorio para que la APK pueda
+    validar nombres, colegios y búsquedas manuales sin conexión a internet.
+    """
+    jovenes = db.query(
+        models.Catequizando.dni,
+        models.Catequizando.qr_token,
+        models.Catequizando.nombres,
+        models.Catequizando.apellidos,
+        models.Catequizando.colegio,
+        models.Catequizando.grupo,
+        models.Catequizando.estado_bautismo,
+    ).all()
+
+    return {
+        "total": len(jovenes),
+        "actualizado_peru": _a_hora_peru(datetime.utcnow()),
+        "catequizandos": [
+            {
+                "dni": j.dni,
+                "qr_token": j.qr_token,
+                "nombres": j.nombres,
+                "apellidos": j.apellidos,
+                "colegio": j.colegio or "Sin asignar",
+                "grupo": j.grupo or "Sin asignar",
+                "bautismo": j.estado_bautismo or "Bautizado",
+            }
+            for j in jovenes
+        ],
+    }
+
+
+@router.post("/api/v1/asistencias/lote", tags=["Móvil APK"])
+def registrar_asistencias_lote(
+    items: List[schemas.AsistenciaQRRequest],
+    db: Session = Depends(get_db),
+):
+    """
+    Recibe toda la cola offline de la APK en una sola petición.
+    No se detiene si un registro es duplicado o de otro colegio;
+    procesa todos y devuelve un resumen exacto.
+    """
+    registrados = 0
+    duplicados = 0
+    rechazados = 0
+    detalles = []
+
+    for req in items:
+        # 1. Determinar fecha/hora original del escaneo offline
+        fecha_registro = datetime.utcnow()
+        if req.fecha_hora_cliente:
+            try:
+                dt_cli = datetime.fromisoformat(req.fecha_hora_cliente.replace("Z", "+00:00"))
+                fecha_registro = (
+                    dt_cli.astimezone(timezone.utc).replace(tzinfo=None)
+                    if dt_cli.tzinfo is not None
+                    else dt_cli
+                )
+            except Exception:
+                pass
+
+        # 2. Validar código de servicio contra la hora en que se escaneó
+        codigo_srv = None
+        if req.codigo_servicio and req.codigo_servicio != "ADMIN-LIBRE":
+            codigo_srv = db.query(models.CodigoServicio).filter(
+                models.CodigoServicio.codigo == req.codigo_servicio.strip().upper()
+            ).first()
+            if not codigo_srv or not codigo_srv.activo or fecha_registro > codigo_srv.expira_en:
+                rechazados += 1
+                detalles.append({
+                    "identificador": req.qr_token or req.dni or "-",
+                    "resultado": "rechazado",
+                    "motivo": "Código de servicio revocado o vencido al momento del escaneo."
+                })
+                continue
+            tipo_final = codigo_srv.tipo_asistencia
+            detalle_final = codigo_srv.detalle_evento
+        else:
+            tipo_final = req.tipo_asistencia
+            detalle_final = req.detalle_evento
+
+        # 3. Buscar catequizando
+        alumno = None
+        if req.qr_token:
+            alumno = db.query(models.Catequizando).filter(
+                models.Catequizando.qr_token == req.qr_token.strip()
+            ).first()
+        elif req.dni:
+            alumno = db.query(models.Catequizando).filter(
+                models.Catequizando.dni == req.dni.strip()
+            ).first()
+
+        if not alumno:
+            rechazados += 1
+            detalles.append({
+                "identificador": req.qr_token or req.dni or "-",
+                "resultado": "rechazado",
+                "motivo": "QR o DNI no encontrado en el directorio."
+            })
+            continue
+
+        # 4. Validar colegio permitido
+        colegio_filtro = (
+            codigo_srv.colegio_permitido
+            if codigo_srv
+            else (req.colegio_permitido or "Todos")
+        )
+        if colegio_filtro and colegio_filtro != "Todos":
+            colegio_alumno = (alumno.colegio or "Sin asignar").strip()
+            if colegio_alumno.lower() != colegio_filtro.strip().lower():
+                rechazados += 1
+                detalles.append({
+                    "identificador": alumno.dni,
+                    "alumno": f"{alumno.nombres} {alumno.apellidos}",
+                    "resultado": "rechazado",
+                    "motivo": f"Colegio no permitido ({colegio_alumno} != {colegio_filtro})."
+                })
+                continue
+
+        # 5. Anti-duplicados (mismo día, tipo y detalle)
+        ya_registrado = db.query(models.Asistencia).filter(
+            models.Asistencia.id_cateq == alumno.id_cateq,
+            models.Asistencia.tipo_asistencia == tipo_final,
+            models.Asistencia.detalle_evento == detalle_final,
+            func.date(models.Asistencia.fecha_hora) == fecha_registro.date()
+        ).first()
+
+        if ya_registrado:
+            duplicados += 1
+            detalles.append({
+                "identificador": alumno.dni,
+                "alumno": f"{alumno.nombres} {alumno.apellidos}",
+                "resultado": "duplicado",
+                "motivo": "Ya tenía asistencia registrada hoy en este evento."
+            })
+            continue
+
+        # 6. Calcular Presente vs Tardanza en Hora Perú
+        estado_asis = "Presente"
+        if codigo_srv and codigo_srv.hora_limite_tardanza:
+            try:
+                lim_h, lim_m = map(int, codigo_srv.hora_limite_tardanza.split(":"))
+                hora_peru = fecha_registro.replace(tzinfo=timezone.utc).astimezone(PERU_TZ)
+                if (hora_peru.hour, hora_peru.minute) > (lim_h, lim_m):
+                    estado_asis = "Tardanza"
+            except Exception:
+                pass
+
+        metodo_final = "Manual" if req.metodo_registro.strip().lower() == "manual" else "QR"
+
+        nueva = models.Asistencia(
+            id_cateq=alumno.id_cateq,
+            id_usuario=req.id_usuario,
+            tipo_asistencia=tipo_final,
+            detalle_evento=detalle_final,
+            estado=estado_asis,
+            metodo_registro=metodo_final,
+            fecha_hora=fecha_registro
+        )
+        db.add(nueva)
+        db.flush()  # Permite detectar duplicados dentro del mismo lote
+        registrados += 1
+        detalles.append({
+            "identificador": alumno.dni,
+            "alumno": f"{alumno.nombres} {alumno.apellidos}",
+            "resultado": "registrado",
+            "estado": estado_asis
+        })
+
+    db.commit()
+    return {
+        "total_recibidos": len(items),
+        "registrados": registrados,
+        "duplicados": duplicados,
+        "rechazados": rechazados,
+        "detalles": detalles
+    }
