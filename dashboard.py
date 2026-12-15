@@ -187,7 +187,7 @@ PERMISOS_POR_ROL = {
     "tesorera": ["📊 Resumen General", "💰 Tesorería"],
     "secretario": ["📊 Resumen General", "🔎 Visualizador General", "👥 Directorio de Catequizandos", "📁 Secretaría"],
     "secretaria": ["📊 Resumen General", "🔎 Visualizador General", "👥 Directorio de Catequizandos", "📁 Secretaría"],
-    "catequista": ["🔎 Visualizador General", "👥 Directorio de Catequizandos", "📋 Control de Asistencias"],
+    "catequista": ["🔎 Visualizador General"],
 }
 
 if st.session_state["acceso_temporal"]:
