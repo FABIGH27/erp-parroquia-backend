@@ -93,3 +93,20 @@ class AsignacionMasivaItem(BaseModel):
     id_cateq: int
     grupo: Optional[str] = None
     salon: Optional[str] = None
+
+
+class ExpedienteArchivoResponse(BaseModel):
+    mensaje: str
+    id_exp: int
+    estado: str
+    archivo_nombre: Optional[str] = None
+    archivo_mime: Optional[str] = None
+    archivo_tamano: Optional[int] = None
+
+
+class ExpedienteUrlResponse(BaseModel):
+    url: str
+    expira_en_seg: int
+    archivo_nombre: str
+    archivo_mime: str
+    archivo_tamano: int

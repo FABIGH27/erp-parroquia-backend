@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -11,6 +11,15 @@ from routers.rt_deps import (
     obtener_anio_activo,
     obtener_usuario_actual,
     requerir_modulo,
+)
+from utils_r2 import (
+    MAX_ARCHIVO_BYTES,
+    construir_key_expediente,
+    eliminar_objeto_r2,
+    generar_url_firmada_lectura,
+    r2_esta_configurado,
+    subir_objeto_r2,
+    validar_archivo_expediente,
 )
 
 router = APIRouter(dependencies=[Depends(obtener_usuario_actual)])
@@ -31,6 +40,17 @@ def _requerir_secretaria_o_resumen_leer(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="No tienes permiso de lectura para consultar el catálogo de documentos.",
     )
+
+
+@router.get("/api/v1/secretaria/r2/estado", tags=["Secretaría"])
+def estado_almacenamiento_r2(
+    _: models.Usuario = Depends(requerir_modulo("secretaria", "leer")),
+):
+    return {
+        "configurado": r2_esta_configurado(),
+        "max_mb": MAX_ARCHIVO_BYTES // (1024 * 1024),
+        "formatos": ["pdf", "jpg", "jpeg", "png", "webp"],
+    }
 
 
 @router.post("/api/v1/secretaria/documentos", tags=["Secretaría"])
@@ -140,10 +160,12 @@ def registrar_o_actualizar_expediente(
 
     return {
         "mensaje": f"Expediente {accion} correctamente",
+        "id_exp": registro.id_exp,
         "alumno": f"{alumno.nombres} {alumno.apellidos}",
         "documento": documento.nombre_doc,
         "estado": registro.estado,
         "fecha_rec": _a_hora_peru(registro.fecha_rec),
+        "tiene_archivo": bool(registro.archivo_key),
     }
 
 
@@ -172,6 +194,10 @@ def consultar_expediente_alumno(
             models.DocumentoRequisito.es_obligatorio,
             models.Expediente.estado,
             models.Expediente.fecha_rec,
+            models.Expediente.archivo_key,
+            models.Expediente.archivo_nombre,
+            models.Expediente.archivo_mime,
+            models.Expediente.archivo_tamano,
             models.Usuario.nombres.label("registrado_por"),
         )
         .join(models.DocumentoRequisito, models.Expediente.id_doc == models.DocumentoRequisito.id_doc)
@@ -191,10 +217,156 @@ def consultar_expediente_alumno(
                 "estado": r.estado,
                 "fecha_recepcion": _a_hora_peru(r.fecha_rec),
                 "registrado_por": r.registrado_por or "Sistema",
+                "tiene_archivo": bool(r.archivo_key),
+                "archivo_nombre": r.archivo_nombre,
+                "archivo_mime": r.archivo_mime,
+                "archivo_tamano": r.archivo_tamano,
             }
             for r in registros
         ],
     }
+
+
+@router.post(
+    "/api/v1/secretaria/expedientes/{id_exp}/archivo",
+    response_model=schemas.ExpedienteArchivoResponse,
+    tags=["Secretaría"],
+)
+def subir_archivo_expediente(
+    id_exp: int,
+    archivo: UploadFile = File(...),
+    marcar_entregado: bool = Form(False),
+    db: Session = Depends(get_db),
+    usuario_actual: models.Usuario = Depends(requerir_modulo("secretaria", "escribir")),
+):
+    exp = db.query(models.Expediente).filter(models.Expediente.id_exp == id_exp).first()
+    if not exp:
+        raise HTTPException(status_code=404, detail="Registro de expediente no encontrado.")
+
+    anio_actual = obtener_anio_activo(db)
+    if exp.anio_ciclo != anio_actual:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Este expediente pertenece a la promoción {exp.anio_ciclo} (histórica). "
+                f"Cambia el Año Operativo a {exp.anio_ciclo} para adjuntar o reemplazar archivos."
+            ),
+        )
+
+    alumno = db.query(models.Catequizando).filter(
+        models.Catequizando.id_cateq == exp.id_cateq
+    ).first()
+    dni_alumno = alumno.dni if alumno else str(exp.id_cateq)
+
+    contenido = archivo.file.read(MAX_ARCHIVO_BYTES + 1)
+    mime_real, ext_real, nombre_limpio = validar_archivo_expediente(
+        contenido,
+        archivo.filename or "documento",
+    )
+
+    nueva_key = construir_key_expediente(exp.anio_ciclo, dni_alumno, exp.id_exp, ext_real)
+    key_anterior = exp.archivo_key
+
+    # 1. Subir primero el nuevo objeto a R2
+    subir_objeto_r2(nueva_key, contenido, mime_real)
+
+    # 2. Guardar metadatos en TiDB; si falla la BD, limpiar el objeto recién subido
+    try:
+        exp.archivo_key = nueva_key
+        exp.archivo_nombre = nombre_limpio
+        exp.archivo_mime = mime_real
+        exp.archivo_tamano = len(contenido)
+        exp.id_usuario = usuario_actual.id_usuario
+        if marcar_entregado and exp.estado != "Entregado":
+            exp.estado = "Entregado"
+            exp.fecha_rec = func.now()
+        db.commit()
+        db.refresh(exp)
+    except Exception:
+        db.rollback()
+        eliminar_objeto_r2(nueva_key)
+        raise
+
+    # 3. Borrar archivo anterior (si existía) para no dejar huérfanos en R2
+    if key_anterior and key_anterior != nueva_key:
+        eliminar_objeto_r2(key_anterior)
+
+    return schemas.ExpedienteArchivoResponse(
+        mensaje="Archivo digital guardado correctamente en almacenamiento privado.",
+        id_exp=exp.id_exp,
+        estado=exp.estado,
+        archivo_nombre=exp.archivo_nombre,
+        archivo_mime=exp.archivo_mime,
+        archivo_tamano=exp.archivo_tamano,
+    )
+
+
+@router.get(
+    "/api/v1/secretaria/expedientes/{id_exp}/archivo-url",
+    response_model=schemas.ExpedienteUrlResponse,
+    tags=["Secretaría"],
+)
+def obtener_url_archivo_expediente(
+    id_exp: int,
+    descargar: bool = False,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_modulo("secretaria", "leer")),
+):
+    exp = db.query(models.Expediente).filter(models.Expediente.id_exp == id_exp).first()
+    if not exp:
+        raise HTTPException(status_code=404, detail="Registro de expediente no encontrado.")
+    if not exp.archivo_key:
+        raise HTTPException(status_code=404, detail="Este expediente no tiene un archivo digital adjunto.")
+
+    url, ttl = generar_url_firmada_lectura(
+        key=exp.archivo_key,
+        nombre_archivo=exp.archivo_nombre,
+        content_type=exp.archivo_mime,
+        descargar=descargar,
+    )
+    return schemas.ExpedienteUrlResponse(
+        url=url,
+        expira_en_seg=ttl,
+        archivo_nombre=exp.archivo_nombre or "documento",
+        archivo_mime=exp.archivo_mime or "application/octet-stream",
+        archivo_tamano=int(exp.archivo_tamano or 0),
+    )
+
+
+@router.delete(
+    "/api/v1/secretaria/expedientes/{id_exp}/archivo",
+    tags=["Secretaría"],
+)
+def eliminar_archivo_expediente(
+    id_exp: int,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_modulo("secretaria", "eliminar")),
+):
+    exp = db.query(models.Expediente).filter(models.Expediente.id_exp == id_exp).first()
+    if not exp:
+        raise HTTPException(status_code=404, detail="Registro de expediente no encontrado.")
+    if not exp.archivo_key:
+        raise HTTPException(status_code=404, detail="Este expediente no tiene un archivo adjunto.")
+
+    anio_actual = obtener_anio_activo(db)
+    if exp.anio_ciclo != anio_actual:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Este expediente pertenece a la promoción {exp.anio_ciclo} (histórica). "
+                f"Cambia el Año Operativo a {exp.anio_ciclo} si necesitas eliminar su archivo."
+            ),
+        )
+
+    key_anterior = exp.archivo_key
+    exp.archivo_key = None
+    exp.archivo_nombre = None
+    exp.archivo_mime = None
+    exp.archivo_tamano = None
+    db.commit()
+
+    eliminar_objeto_r2(key_anterior)
+    return {"mensaje": "Archivo digital eliminado correctamente."}
 
 
 @router.delete("/api/v1/secretaria/expedientes/{id_exp}", tags=["Secretaría"])
@@ -217,6 +389,8 @@ def eliminar_expediente(
             ),
         )
 
+    key_anterior = exp.archivo_key
     db.delete(exp)
     db.commit()
+    eliminar_objeto_r2(key_anterior)
     return {"mensaje": "Registro eliminado correctamente."}

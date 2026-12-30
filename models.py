@@ -123,6 +123,10 @@ class Expediente(Base):
     estado = Column(Enum("Entregado", "Pendiente", "Observado"), nullable=False)
     fecha_rec = Column(TIMESTAMP, nullable=True, default=None)
     anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
+    archivo_key = Column(String(255), nullable=True)
+    archivo_nombre = Column(String(150), nullable=True)
+    archivo_mime = Column(String(80), nullable=True)
+    archivo_tamano = Column(Integer, nullable=True)
 
 
 class ClaveTemporal(Base):
