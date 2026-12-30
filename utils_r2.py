@@ -1,3 +1,4 @@
+import io
 import logging
 import os
 import re
@@ -7,10 +8,23 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import HTTPException, status
+from PIL import Image, ImageOps, UnidentifiedImageError
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+import models
 
 logger = logging.getLogger(__name__)
 
-MAX_ARCHIVO_BYTES = 5 * 1024 * 1024  # 5 MB
+# Protección contra decompression bombs en Render Free (512 MB RAM)
+Image.MAX_IMAGE_PIXELS = 40_000_000
+
+MAX_ARCHIVO_BYTES = 5 * 1024 * 1024  # 5 MB de entrada
+BYTES_POR_GB_DECIMAL = 1_000_000_000  # Base decimal conservadora (8 GB = ~7.45 GiB)
+
+MAX_LADO_PX = 2000
+JPEG_QUALITY_DOC = 85
+UMBRAL_SIN_RECOMPRIMIR_BYTES = 250 * 1024  # Fotos ya livianas (ej. WhatsApp)
+UMBRAL_PNG_A_JPEG_BYTES = 600 * 1024
 
 EXT_POR_MIME = {
     "application/pdf": "pdf",
@@ -45,6 +59,21 @@ def _leer_config_r2() -> dict:
         "bucket": bucket,
         "endpoint": endpoint,
     }
+
+
+def _leer_float_env(nombre: str, default: float) -> float:
+    raw = (os.getenv(nombre) or str(default)).strip()
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def obtener_limites_gb() -> tuple[float, float]:
+    limite_gb = _leer_float_env("R2_MAX_TOTAL_GB", 8.0)
+    aviso_gb = _leer_float_env("R2_WARN_TOTAL_GB", min(7.0, limite_gb * 0.875))
+    return limite_gb, min(aviso_gb, limite_gb)
 
 
 def r2_esta_configurado() -> bool:
@@ -101,6 +130,58 @@ def _obtener_cliente_y_bucket():
     return _cliente_r2, cfg["bucket"]
 
 
+def obtener_uso_r2_bytes(db: Session) -> int:
+    bytes_exp = (
+        db.query(func.coalesce(func.sum(models.Expediente.archivo_tamano), 0))
+        .filter(models.Expediente.archivo_key.isnot(None))
+        .scalar()
+        or 0
+    )
+    bytes_pag = (
+        db.query(func.coalesce(func.sum(models.Pago.archivo_tamano), 0))
+        .filter(models.Pago.archivo_key.isnot(None))
+        .scalar()
+        or 0
+    )
+    return int(bytes_exp) + int(bytes_pag)
+
+
+def resumen_estado_r2(db: Session) -> dict:
+    limite_gb, aviso_gb = obtener_limites_gb()
+    usado_bytes = obtener_uso_r2_bytes(db)
+    usado_gb = usado_bytes / BYTES_POR_GB_DECIMAL
+    pct = min(100.0, (usado_gb / limite_gb) * 100.0) if limite_gb > 0 else 100.0
+    return {
+        "configurado": r2_esta_configurado(),
+        "max_mb": MAX_ARCHIVO_BYTES // (1024 * 1024),
+        "formatos": ["pdf", "jpg", "jpeg", "png", "webp"],
+        "compresion_activa": True,
+        "usado_bytes": usado_bytes,
+        "usado_gb": round(usado_gb, 3),
+        "limite_gb": round(limite_gb, 2),
+        "aviso_gb": round(aviso_gb, 2),
+        "porcentaje": round(pct, 1),
+        "en_aviso": usado_gb >= aviso_gb,
+        "bloqueado": usado_gb >= limite_gb,
+    }
+
+
+def verificar_cuota_r2(db: Session, bytes_nuevos: int, bytes_reemplazados: int = 0):
+    limite_gb, _ = obtener_limites_gb()
+    limite_bytes = int(limite_gb * BYTES_POR_GB_DECIMAL)
+    usado_actual = obtener_uso_r2_bytes(db)
+    proyectado = max(0, usado_actual - int(bytes_reemplazados or 0)) + int(bytes_nuevos)
+    if proyectado > limite_bytes:
+        usado_gb = usado_actual / BYTES_POR_GB_DECIMAL
+        raise HTTPException(
+            status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
+            detail=(
+                f"Se alcanzó el límite de seguridad configurado ({limite_gb:.1f} GB; "
+                f"uso actual: {usado_gb:.2f} GB). Archiva o depura documentos antiguos antes de subir más."
+            ),
+        )
+
+
 def _detectar_mime_por_bytes(contenido: bytes) -> str | None:
     if contenido.startswith(b"%PDF-"):
         return "application/pdf"
@@ -122,6 +203,79 @@ def _sanitizar_nombre_archivo(nombre_original: str, ext_real: str) -> str:
         base_limpia = "documento"
     base_limpia = base_limpia[:110]
     return f"{base_limpia}.{ext_real}"
+
+
+def _a_rgb_fondo_blanco(im: Image.Image) -> Image.Image:
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        im_rgba = im.convert("RGBA")
+        fondo = Image.new("RGB", im_rgba.size, (255, 255, 255))
+        fondo.paste(im_rgba, mask=im_rgba.split()[-1])
+        return fondo
+    if im.mode != "RGB":
+        return im.convert("RGB")
+    return im
+
+
+def _comprimir_imagen_documento(contenido: bytes, mime_real: str, ext_real: str) -> tuple[bytes, str, str]:
+    try:
+        with Image.open(io.BytesIO(contenido)) as img:
+            orient = img.getexif().get(274, 1) if hasattr(img, "getexif") else 1
+            w, h = img.size
+            necesita_resize = max(w, h) > MAX_LADO_PX
+            necesita_rotar = orient not in (1, None)
+
+            # Evita doble compresión en fotos ya livianas (ej. WhatsApp)
+            if mime_real in ("image/jpeg", "image/webp") and not necesita_resize and not necesita_rotar:
+                if len(contenido) <= UMBRAL_SIN_RECOMPRIMIR_BYTES:
+                    return contenido, mime_real, ext_real
+
+            img_proc = ImageOps.exif_transpose(img)
+            if necesita_resize:
+                img_proc.thumbnail((MAX_LADO_PX, MAX_LADO_PX), Image.Resampling.LANCZOS)
+
+            if mime_real == "image/png":
+                buf_png = io.BytesIO()
+                img_png = img_proc
+                if img_png.mode not in ("RGB", "RGBA", "L", "LA", "P"):
+                    img_png = img_png.convert("RGBA")
+                img_png.save(buf_png, format="PNG", optimize=True)
+                out_png = buf_png.getvalue()
+
+                if len(out_png) > UMBRAL_PNG_A_JPEG_BYTES:
+                    buf_jpg = io.BytesIO()
+                    _a_rgb_fondo_blanco(img_proc).save(
+                        buf_jpg,
+                        format="JPEG",
+                        quality=JPEG_QUALITY_DOC,
+                        subsampling=0,
+                        optimize=True,
+                    )
+                    out_jpg = buf_jpg.getvalue()
+                    if len(out_jpg) < len(out_png) * 0.75:
+                        return out_jpg, "image/jpeg", "jpg"
+
+                if not necesita_rotar and len(out_png) >= len(contenido):
+                    return contenido, mime_real, ext_real
+                return out_png, "image/png", "png"
+
+            buf_jpg = io.BytesIO()
+            _a_rgb_fondo_blanco(img_proc).save(
+                buf_jpg,
+                format="JPEG",
+                quality=JPEG_QUALITY_DOC,
+                subsampling=0,
+                optimize=True,
+            )
+            out_jpg = buf_jpg.getvalue()
+            if not necesita_rotar and len(out_jpg) >= len(contenido):
+                return contenido, mime_real, ext_real
+            return out_jpg, "image/jpeg", "jpg"
+
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as e:
+        raise HTTPException(
+            status_code=400,
+            detail="La imagen está dañada o excede la resolución segura permitida.",
+        ) from e
 
 
 def validar_archivo_expediente(contenido: bytes, nombre_original: str) -> tuple[str, str, str]:
@@ -152,9 +306,26 @@ def validar_archivo_expediente(contenido: bytes, nombre_original: str) -> tuple[
     return mime_real, ext_real, nombre_limpio
 
 
-def construir_key_expediente(anio_ciclo: int, dni: str, id_exp: int, ext: str) -> str:
+def procesar_archivo_adjunto(contenido: bytes, nombre_original: str) -> tuple[bytes, str, str, str]:
+    mime_real, ext_real, _ = validar_archivo_expediente(contenido, nombre_original)
+    if mime_real == "application/pdf":
+        nombre_final = _sanitizar_nombre_archivo(nombre_original, ext_real)
+        return contenido, mime_real, ext_real, nombre_final
+
+    contenido_final, mime_final, ext_final = _comprimir_imagen_documento(contenido, mime_real, ext_real)
+    nombre_final = _sanitizar_nombre_archivo(nombre_original, ext_final)
+    return contenido_final, mime_final, ext_final, nombre_final
+
+
+def construir_key_archivo(prefijo: str, anio_ciclo: int, dni: str, id_registro: int, ext: str) -> str:
+    pref_limpio = re.sub(r"[^a-z0-9_]", "", (prefijo or "archivos").lower())
+    etiq = "exp" if pref_limpio == "expedientes" else ("pago" if pref_limpio == "pagos" else "doc")
     dni_limpio = re.sub(r"[^0-9A-Za-z]", "", dni or "sin_dni")
-    return f"expedientes/{int(anio_ciclo)}/{dni_limpio}/exp_{int(id_exp)}_{secrets.token_hex(6)}.{ext}"
+    return f"{pref_limpio}/{int(anio_ciclo)}/{dni_limpio}/{etiq}_{int(id_registro)}_{secrets.token_hex(6)}.{ext}"
+
+
+def construir_key_expediente(anio_ciclo: int, dni: str, id_exp: int, ext: str) -> str:
+    return construir_key_archivo("expedientes", anio_ciclo, dni, id_exp, ext)
 
 
 def subir_objeto_r2(key: str, contenido: bytes, content_type: str):
@@ -191,7 +362,7 @@ def generar_url_firmada_lectura(
     cliente, bucket = _obtener_cliente_y_bucket()
     ttl = expira_seg or obtener_expiracion_seg()
     disposicion = "attachment" if descargar else "inline"
-    nombre_seguro = re.sub(r'[^A-Za-z0-9._-]', "_", nombre_archivo or "documento")
+    nombre_seguro = re.sub(r"[^A-Za-z0-9._-]", "_", nombre_archivo or "documento")
 
     params = {
         "Bucket": bucket,
@@ -207,11 +378,18 @@ def generar_url_firmada_lectura(
             Params=params,
             ExpiresIn=ttl,
         )
-    except (ClientError, BotoCoreError) as e:
-        logger.exception("Error generando URL firmada R2 (%s)", key)
+    except ClientError as e:
+        codigo = e.response.get("Error", {}).get("Code", "ClientError")
+        logger.exception("Error generando URL firmada R2 (%s): %s", key, codigo)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="No se pudo generar el enlace temporal de lectura.",
+            detail=f"No se pudo generar el enlace temporal en R2 ({codigo}).",
+        ) from e
+    except BotoCoreError as e:
+        logger.exception("Error de conexión generando URL firmada R2 (%s)", key)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="No se pudo conectar con Cloudflare R2 para generar el enlace.",
         ) from e
 
     return url, ttl

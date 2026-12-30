@@ -14,12 +14,13 @@ from routers.rt_deps import (
 )
 from utils_r2 import (
     MAX_ARCHIVO_BYTES,
-    construir_key_expediente,
+    construir_key_archivo,
     eliminar_objeto_r2,
     generar_url_firmada_lectura,
-    r2_esta_configurado,
+    procesar_archivo_adjunto,
+    resumen_estado_r2,
     subir_objeto_r2,
-    validar_archivo_expediente,
+    verificar_cuota_r2,
 )
 
 router = APIRouter(dependencies=[Depends(obtener_usuario_actual)])
@@ -44,13 +45,10 @@ def _requerir_secretaria_o_resumen_leer(
 
 @router.get("/api/v1/secretaria/r2/estado", tags=["Secretaría"])
 def estado_almacenamiento_r2(
+    db: Session = Depends(get_db),
     _: models.Usuario = Depends(requerir_modulo("secretaria", "leer")),
 ):
-    return {
-        "configurado": r2_esta_configurado(),
-        "max_mb": MAX_ARCHIVO_BYTES // (1024 * 1024),
-        "formatos": ["pdf", "jpg", "jpeg", "png", "webp"],
-    }
+    return resumen_estado_r2(db)
 
 
 @router.post("/api/v1/secretaria/documentos", tags=["Secretaría"])
@@ -258,13 +256,14 @@ def subir_archivo_expediente(
     ).first()
     dni_alumno = alumno.dni if alumno else str(exp.id_cateq)
 
-    contenido = archivo.file.read(MAX_ARCHIVO_BYTES + 1)
-    mime_real, ext_real, nombre_limpio = validar_archivo_expediente(
-        contenido,
+    contenido_raw = archivo.file.read(MAX_ARCHIVO_BYTES + 1)
+    contenido, mime_real, ext_real, nombre_limpio = procesar_archivo_adjunto(
+        contenido_raw,
         archivo.filename or "documento",
     )
+    verificar_cuota_r2(db, len(contenido), bytes_reemplazados=exp.archivo_tamano or 0)
 
-    nueva_key = construir_key_expediente(exp.anio_ciclo, dni_alumno, exp.id_exp, ext_real)
+    nueva_key = construir_key_archivo("expedientes", exp.anio_ciclo, dni_alumno, exp.id_exp, ext_real)
     key_anterior = exp.archivo_key
 
     # 1. Subir primero el nuevo objeto a R2

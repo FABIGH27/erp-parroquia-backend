@@ -1,5 +1,6 @@
 import pandas as pd
 import streamlit as st
+from utils.adjuntos import etiqueta_adjunto, mostrar_visor_adjunto_r2
 from utils.api import (
     ACTIVIDADES_PARROQUIALES,
     MISAS_ANUALES,
@@ -179,12 +180,44 @@ def mostrar_visualizador():
             st.markdown("**Historial de Pagos Realizados**")
             if pagos_historial:
                 df_ph = pd.DataFrame(pagos_historial)
-                st.dataframe(df_ph, use_container_width=True, hide_index=True)
+                df_ph["Comprobante"] = [etiqueta_adjunto(p) for p in pagos_historial]
+                cols_ocultar = {"tiene_archivo", "archivo_nombre", "archivo_mime", "archivo_tamano"}
+                df_ph_ver = df_ph[[c for c in df_ph.columns if c not in cols_ocultar]]
+
+                st.dataframe(df_ph_ver, use_container_width=True, hide_index=True)
                 mostrar_botones_exportacion(
-                    df_ph,
+                    df_ph_ver,
                     f"pagos_{datos['DNI']}",
                     f"Pagos - {datos['Nombres']} {datos['Apellidos']}",
                 )
+
+                pagos_con_arch = [p for p in pagos_historial if p.get("tiene_archivo")]
+                if pagos_con_arch:
+                    r2_tes = api_get("/api/v1/tesoreria/r2/estado")
+                    r2_tes_ok = bool((r2_tes or {}).get("configurado", False))
+
+                    st.markdown("**📎 Ver comprobante digital**")
+                    if not r2_tes_ok:
+                        st.caption("☁️ Almacenamiento R2 no disponible o sin configurar en el servidor.")
+                    opc_p_vis = {
+                        f"ID {p['ID']} - {p['Concepto']} | Boleta: {p['Boleta']} ({p['Fecha y Hora']})": p
+                        for p in pagos_con_arch
+                    }
+                    lbl_p_vis = st.selectbox(
+                        "Selecciona el pago con comprobante:",
+                        list(opc_p_vis.keys()),
+                        key=f"vis_sel_pago_{datos['ID']}",
+                    )
+                    p_sel = opc_p_vis[lbl_p_vis]
+                    mostrar_visor_adjunto_r2(
+                        tipo_recurso="pago",
+                        id_registro=p_sel["ID"],
+                        meta_archivo=p_sel,
+                        r2_ok=r2_tes_ok,
+                        puede_ed=False,
+                        puede_del=False,
+                        key_prefix="vis",
+                    )
             else:
                 st.info("Este catequizando aún no tiene pagos registrados.")
 
@@ -192,11 +225,46 @@ def mostrar_visualizador():
         with mapa_tabs_vis["docs"]:
             if documentos:
                 df_d = pd.DataFrame(documentos)
-                st.dataframe(df_d, use_container_width=True, hide_index=True)
+                df_d["Archivo Digital"] = [etiqueta_adjunto(d) for d in documentos]
+                cols_ocultar = {"id_exp", "tiene_archivo", "archivo_nombre", "archivo_mime", "archivo_tamano"}
+                df_d_ver = df_d[[c for c in df_d.columns if c not in cols_ocultar]]
+
+                st.dataframe(df_d_ver, use_container_width=True, hide_index=True)
                 mostrar_botones_exportacion(
-                    df_d,
+                    df_d_ver,
                     f"documentos_{datos['DNI']}",
                     f"Documentos - {datos['Nombres']} {datos['Apellidos']}",
                 )
+
+                docs_con_arch = [
+                    d for d in documentos
+                    if d.get("tiene_archivo") and d.get("id_exp") is not None
+                ]
+                if docs_con_arch:
+                    r2_sec = api_get("/api/v1/secretaria/r2/estado")
+                    r2_sec_ok = bool((r2_sec or {}).get("configurado", False))
+
+                    st.markdown("**📎 Ver archivo digital del expediente**")
+                    if not r2_sec_ok:
+                        st.caption("☁️ Almacenamiento R2 no disponible o sin configurar en el servidor.")
+                    opc_d_vis = {
+                        f"{d['Documento']} ({d['Estado']})": d
+                        for d in docs_con_arch
+                    }
+                    lbl_d_vis = st.selectbox(
+                        "Selecciona el documento con archivo:",
+                        list(opc_d_vis.keys()),
+                        key=f"vis_sel_doc_{datos['ID']}",
+                    )
+                    d_sel = opc_d_vis[lbl_d_vis]
+                    mostrar_visor_adjunto_r2(
+                        tipo_recurso="expediente",
+                        id_registro=d_sel["id_exp"],
+                        meta_archivo=d_sel,
+                        r2_ok=r2_sec_ok,
+                        puede_ed=False,
+                        puede_del=False,
+                        key_prefix="vis",
+                    )
             else:
                 st.info("No hay documentos requisito configurados.")

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 import models
@@ -10,6 +10,16 @@ from routers.rt_deps import (
     obtener_anio_activo,
     obtener_usuario_actual,
     requerir_modulo,
+)
+from utils_r2 import (
+    MAX_ARCHIVO_BYTES,
+    construir_key_archivo,
+    eliminar_objeto_r2,
+    generar_url_firmada_lectura,
+    procesar_archivo_adjunto,
+    resumen_estado_r2,
+    subir_objeto_r2,
+    verificar_cuota_r2,
 )
 
 router = APIRouter(dependencies=[Depends(obtener_usuario_actual)])
@@ -30,6 +40,14 @@ def _requerir_tesoreria_o_resumen_leer(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="No tienes permiso de lectura para consultar conceptos de pago.",
     )
+
+
+@router.get("/api/v1/tesoreria/r2/estado", tags=["Tesorería"])
+def estado_almacenamiento_r2_tesoreria(
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_modulo("tesoreria", "leer")),
+):
+    return resumen_estado_r2(db)
 
 
 @router.get("/tesoreria/balance", tags=["Tesorería"])
@@ -146,6 +164,7 @@ def registrar_pago(
         "monto": float(nuevo_pago.monto),
         "metodo_pago": nuevo_pago.metodo_pago,
         "fecha_hora": _a_hora_peru(nuevo_pago.fecha_hora),
+        "tiene_archivo": False,
     }
 
 
@@ -170,6 +189,10 @@ def listar_pagos(
             models.Pago.monto,
             models.Pago.metodo_pago,
             models.Pago.fecha_hora,
+            models.Pago.archivo_key,
+            models.Pago.archivo_nombre,
+            models.Pago.archivo_mime,
+            models.Pago.archivo_tamano,
             models.Usuario.nombres.label("registrado_por"),
         )
         .join(models.Catequizando, models.Pago.id_cateq == models.Catequizando.id_cateq)
@@ -200,10 +223,146 @@ def listar_pagos(
                 "metodo_pago": r.metodo_pago,
                 "fecha_hora": _a_hora_peru(r.fecha_hora),
                 "registrado_por": r.registrado_por or "Sistema",
+                "tiene_archivo": bool(r.archivo_key),
+                "archivo_nombre": r.archivo_nombre,
+                "archivo_mime": r.archivo_mime,
+                "archivo_tamano": r.archivo_tamano,
             }
             for r in registros
         ],
     }
+
+
+@router.post(
+    "/api/v1/tesoreria/pagos/{id_pago}/archivo",
+    response_model=schemas.ArchivoAdjuntoResponse,
+    tags=["Tesorería"],
+)
+def subir_comprobante_pago(
+    id_pago: int,
+    archivo: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    usuario_actual: models.Usuario = Depends(requerir_modulo("tesoreria", "escribir")),
+):
+    pago = db.query(models.Pago).filter(models.Pago.id_pago == id_pago).first()
+    if not pago:
+        raise HTTPException(status_code=404, detail="Pago no encontrado.")
+
+    anio_actual = obtener_anio_activo(db)
+    if pago.anio_ciclo != anio_actual:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Este pago pertenece a la promoción {pago.anio_ciclo} (histórica). "
+                f"Cambia el Año Operativo a {pago.anio_ciclo} para adjuntar o reemplazar su comprobante."
+            ),
+        )
+
+    alumno = db.query(models.Catequizando).filter(
+        models.Catequizando.id_cateq == pago.id_cateq
+    ).first()
+    dni_alumno = alumno.dni if alumno else str(pago.id_cateq)
+
+    contenido_raw = archivo.file.read(MAX_ARCHIVO_BYTES + 1)
+    contenido, mime_real, ext_real, nombre_limpio = procesar_archivo_adjunto(
+        contenido_raw,
+        archivo.filename or "comprobante",
+    )
+    verificar_cuota_r2(db, len(contenido), bytes_reemplazados=pago.archivo_tamano or 0)
+
+    nueva_key = construir_key_archivo("pagos", pago.anio_ciclo, dni_alumno, pago.id_pago, ext_real)
+    key_anterior = pago.archivo_key
+
+    subir_objeto_r2(nueva_key, contenido, mime_real)
+
+    try:
+        pago.archivo_key = nueva_key
+        pago.archivo_nombre = nombre_limpio
+        pago.archivo_mime = mime_real
+        pago.archivo_tamano = len(contenido)
+        pago.id_usuario = usuario_actual.id_usuario
+        db.commit()
+        db.refresh(pago)
+    except Exception:
+        db.rollback()
+        eliminar_objeto_r2(nueva_key)
+        raise
+
+    if key_anterior and key_anterior != nueva_key:
+        eliminar_objeto_r2(key_anterior)
+
+    return schemas.ArchivoAdjuntoResponse(
+        mensaje="Comprobante guardado correctamente en almacenamiento privado.",
+        id_registro=pago.id_pago,
+        archivo_nombre=pago.archivo_nombre,
+        archivo_mime=pago.archivo_mime,
+        archivo_tamano=pago.archivo_tamano,
+    )
+
+
+@router.get(
+    "/api/v1/tesoreria/pagos/{id_pago}/archivo-url",
+    response_model=schemas.ArchivoUrlResponse,
+    tags=["Tesorería"],
+)
+def obtener_url_comprobante_pago(
+    id_pago: int,
+    descargar: bool = False,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_modulo("tesoreria", "leer")),
+):
+    pago = db.query(models.Pago).filter(models.Pago.id_pago == id_pago).first()
+    if not pago:
+        raise HTTPException(status_code=404, detail="Pago no encontrado.")
+    if not pago.archivo_key:
+        raise HTTPException(status_code=404, detail="Este pago no tiene un comprobante adjunto.")
+
+    url, ttl = generar_url_firmada_lectura(
+        key=pago.archivo_key,
+        nombre_archivo=pago.archivo_nombre,
+        content_type=pago.archivo_mime,
+        descargar=descargar,
+    )
+    return schemas.ArchivoUrlResponse(
+        url=url,
+        expira_en_seg=ttl,
+        archivo_nombre=pago.archivo_nombre or "comprobante",
+        archivo_mime=pago.archivo_mime or "application/octet-stream",
+        archivo_tamano=int(pago.archivo_tamano or 0),
+    )
+
+
+@router.delete("/api/v1/tesoreria/pagos/{id_pago}/archivo", tags=["Tesorería"])
+def eliminar_comprobante_pago(
+    id_pago: int,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_modulo("tesoreria", "eliminar")),
+):
+    pago = db.query(models.Pago).filter(models.Pago.id_pago == id_pago).first()
+    if not pago:
+        raise HTTPException(status_code=404, detail="Pago no encontrado.")
+    if not pago.archivo_key:
+        raise HTTPException(status_code=404, detail="Este pago no tiene un comprobante adjunto.")
+
+    anio_actual = obtener_anio_activo(db)
+    if pago.anio_ciclo != anio_actual:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Este pago pertenece a la promoción {pago.anio_ciclo} (histórica). "
+                f"Cambia el Año Operativo a {pago.anio_ciclo} si necesitas eliminar su comprobante."
+            ),
+        )
+
+    key_anterior = pago.archivo_key
+    pago.archivo_key = None
+    pago.archivo_nombre = None
+    pago.archivo_mime = None
+    pago.archivo_tamano = None
+    db.commit()
+
+    eliminar_objeto_r2(key_anterior)
+    return {"mensaje": "Comprobante eliminado correctamente."}
 
 
 @router.delete("/api/v1/tesoreria/pagos/{id_pago}", tags=["Tesorería"])
@@ -226,6 +385,8 @@ def eliminar_pago(
             ),
         )
 
+    key_anterior = pago.archivo_key
     db.delete(pago)
     db.commit()
+    eliminar_objeto_r2(key_anterior)
     return {"mensaje": "Pago anulado y eliminado correctamente."}

@@ -1,5 +1,10 @@
 import pandas as pd
 import streamlit as st
+from utils.adjuntos import (
+    etiqueta_adjunto,
+    mostrar_barra_cuota_r2,
+    mostrar_visor_adjunto_r2,
+)
 from utils.api import (
     API_URL,
     api_delete,
@@ -18,21 +23,22 @@ from utils.estilos import mostrar_encabezado_modulo, selector_con_buscador
 from utils.reportes import mostrar_botones_exportacion
 
 
-def _formatear_tamano(num_bytes) -> str:
-    if not num_bytes:
-        return "-"
-    kb = float(num_bytes) / 1024.0
-    if kb < 1024:
-        return f"{kb:.1f} KB"
-    return f"{kb / 1024.0:.2f} MB"
-
-
 def mostrar_secretaria():
     mostrar_encabezado_modulo(
         "Módulo de Secretaría",
         "Control de expedientes, documentos requisito y archivo digital privado",
         "assets/corazon.jpg",
     )
+
+    flash = st.session_state.pop("flash_secretaria", None)
+    if flash:
+        nivel, texto = flash
+        if nivel == "success":
+            st.success(texto)
+        elif nivel == "warning":
+            st.warning(texto)
+        else:
+            st.error(texto)
 
     solo_lectura_hist = es_anio_historico()
     if solo_lectura_hist:
@@ -43,6 +49,7 @@ def mostrar_secretaria():
 
     r2_estado = api_get("/api/v1/secretaria/r2/estado")
     r2_ok = bool((r2_estado or {}).get("configurado", False))
+    r2_bloqueado = bool((r2_estado or {}).get("bloqueado", False))
 
     tab_exp, tab_docs = st.tabs(["📋 Control de Expedientes", "⚙️ Catálogo de Documentos Requisito"])
 
@@ -96,12 +103,7 @@ def mostrar_secretaria():
             st.info("Aún no hay documentos requisito registrados para este año.")
 
     with tab_exp:
-        if r2_estado is not None and not r2_ok:
-            st.warning(
-                "☁️ El almacenamiento privado **Cloudflare R2** aún no tiene sus variables cargadas en Render "
-                "(`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`). "
-                "Puedes registrar estados normalmente; la subida de fotos/PDF se habilitará al cargarlas."
-            )
+        mostrar_barra_cuota_r2(r2_estado)
 
         lista_jovenes = api_get("/api/v1/catequizandos") or []
 
@@ -119,6 +121,15 @@ def mostrar_secretaria():
                         alumno_sel = c1.selectbox("Catequizando", list(opciones_j.keys()))
                         doc_sel = c2.selectbox("Documento Requisito", list(opciones_d.keys()))
                         estado_exp = c3.selectbox("Estado", ["Entregado", "Pendiente", "Observado"])
+
+                        archivo_exp_up = None
+                        if r2_ok and not r2_bloqueado:
+                            archivo_exp_up = st.file_uploader(
+                                "Archivo digital (opcional, máx. 5 MB: PDF, JPG, PNG o WEBP)",
+                                type=["pdf", "jpg", "jpeg", "png", "webp"],
+                                key="up_exp_inicial",
+                            )
+
                         btn_exp = st.form_submit_button("Guardar Estado", type="primary")
 
                         if btn_exp:
@@ -133,8 +144,41 @@ def mostrar_secretaria():
                                 timeout=15,
                             )
                             if resp_e.status_code in [200, 201]:
+                                id_exp_nuevo = resp_e.json().get("id_exp")
+                                msg_ok = "Expediente actualizado correctamente."
+                                if archivo_exp_up is not None and id_exp_nuevo:
+                                    with st.spinner("Optimizando y subiendo archivo a Cloudflare R2..."):
+                                        r_up = get_http_session().post(
+                                            f"{API_URL}/api/v1/secretaria/expedientes/{id_exp_nuevo}/archivo",
+                                            files={
+                                                "archivo": (
+                                                    archivo_exp_up.name,
+                                                    archivo_exp_up.getvalue(),
+                                                    archivo_exp_up.type or "application/octet-stream",
+                                                )
+                                            },
+                                            data={"marcar_entregado": "false"},
+                                            headers=auth_headers(),
+                                            timeout=60,
+                                        )
+                                    if r_up.status_code in (200, 201):
+                                        st.session_state.get("r2_links_activos", {}).pop(
+                                            ("expediente", int(id_exp_nuevo)), None
+                                        )
+                                        st.session_state["flash_secretaria"] = (
+                                            "success",
+                                            f"{msg_ok} Archivo adjuntado correctamente.",
+                                        )
+                                    else:
+                                        st.session_state["flash_secretaria"] = (
+                                            "warning",
+                                            f"{msg_ok} Sin embargo, el archivo no se pudo subir "
+                                            f"({r_up.status_code}): {extraer_error_api(r_up)}. "
+                                            "Puedes subirlo abajo en Archivo Digital Privado.",
+                                        )
+                                else:
+                                    st.session_state["flash_secretaria"] = ("success", msg_ok)
                                 st.cache_data.clear()
-                                st.success("Expediente actualizado correctamente.")
                                 st.rerun()
                             else:
                                 st.error(f"Error ({resp_e.status_code}): {extraer_error_api(resp_e)}")
@@ -177,21 +221,18 @@ def mostrar_secretaria():
             st.info("Este catequizando aún no tiene documentos registrados. Regístralo primero arriba para poder adjuntar su PDF o foto.")
             return
 
-        filas_tabla = []
-        for d in docs_alumno:
-            if d.get("tiene_archivo"):
-                arch_txt = f"📎 {d.get('archivo_nombre') or 'archivo'} ({_formatear_tamano(d.get('archivo_tamano'))})"
-            else:
-                arch_txt = "Sin adjunto"
-            filas_tabla.append({
+        filas_tabla = [
+            {
                 "id_exp": d["id_exp"],
                 "Documento": d["documento"],
                 "Obligatorio": "Sí" if d.get("obligatorio") else "No",
                 "Estado": d["estado"],
-                "Archivo Digital": arch_txt,
+                "Archivo Digital": etiqueta_adjunto(d),
                 "Fecha Recepción": d.get("fecha_recepcion", "-"),
                 "Registrado por": d.get("registrado_por", "-"),
-            })
+            }
+            for d in docs_alumno
+        ]
 
         df_exp = pd.DataFrame(filas_tabla)
         st.dataframe(df_exp, use_container_width=True, hide_index=True)
@@ -214,107 +255,17 @@ def mostrar_secretaria():
             key=f"sel_arch_{dni_consulta}",
         )
         doc_arch = opciones_arch[doc_arch_lbl]
-        id_exp_arch = doc_arch["id_exp"]
-
-        if doc_arch.get("tiene_archivo"):
-            st.caption(
-                f"Archivo actual: **{doc_arch.get('archivo_nombre') or 'documento'}** • "
-                f"{_formatear_tamano(doc_arch.get('archivo_tamano'))} • `{doc_arch.get('archivo_mime') or '-'}`"
-            )
-            c_v1, c_v2, c_v3 = st.columns([1.4, 1.4, 1.2])
-            forzar_dl = c_v1.checkbox(
-                "Forzar descarga",
-                value=False,
-                key=f"chk_dl_r2_{id_exp_arch}",
-            )
-            if c_v2.button(
-                "🔗 Generar enlace temporal",
-                type="primary",
-                key=f"btn_url_r2_{id_exp_arch}",
-                disabled=not r2_ok,
-            ):
-                r_url = api_get_raw(
-                    f"/api/v1/secretaria/expedientes/{id_exp_arch}/archivo-url",
-                    params={"descargar": str(forzar_dl).lower()},
-                    timeout=15,
-                )
-                if r_url.status_code == 200:
-                    data_url = r_url.json()
-                    data_url["id_exp"] = id_exp_arch
-                    st.session_state["r2_link_activo"] = data_url
-                else:
-                    st.error(
-                        f"No se pudo generar el enlace ({r_url.status_code}): "
-                        f"{extraer_error_api(r_url)}"
-                    )
-
-            if puede_del and c_v3.button(
-                "🗑️ Quitar solo archivo",
-                key=f"btn_del_arch_r2_{id_exp_arch}",
-            ):
-                r_da = api_delete(
-                    f"/api/v1/secretaria/expedientes/{id_exp_arch}/archivo",
-                    timeout=20,
-                )
-                if r_da.status_code == 200:
-                    st.session_state.pop("r2_link_activo", None)
-                    st.cache_data.clear()
-                    st.success("Archivo digital eliminado.")
-                    st.rerun()
-                else:
-                    st.error(f"Error ({r_da.status_code}): {extraer_error_api(r_da)}")
-
-            link_activo = st.session_state.get("r2_link_activo")
-            if link_activo and link_activo.get("id_exp") == id_exp_arch:
-                mins = max(1, int(link_activo.get("expira_en_seg", 600)) // 60)
-                st.link_button(
-                    f"📄 Abrir / Descargar: {link_activo.get('archivo_nombre', 'documento')}",
-                    link_activo["url"],
-                    use_container_width=True,
-                )
-                st.caption(
-                    f"🔒 Enlace privado temporal (vigente ~{mins} min). "
-                    "Por privacidad, no lo compartas fuera de Secretaría."
-                )
-
-        if puede_ed and r2_ok:
-            st.markdown("**Subir o reemplazar foto / PDF (máx. 5 MB)**")
-            archivo_up = st.file_uploader(
-                "Formatos permitidos: PDF, JPG, PNG o WEBP",
-                type=["pdf", "jpg", "jpeg", "png", "webp"],
-                key=f"r2_up_{id_exp_arch}",
-            )
-            marcar_ent = st.checkbox(
-                "Marcar documento como 'Entregado' al subir",
-                value=(doc_arch.get("estado") != "Entregado"),
-                key=f"r2_mark_ent_{id_exp_arch}",
-            )
-            if archivo_up is not None and st.button(
-                "☁️ Subir archivo privado",
-                type="primary",
-                key=f"btn_subir_r2_{id_exp_arch}",
-            ):
-                with st.spinner("Subiendo documento a Cloudflare R2..."):
-                    r_up = get_http_session().post(
-                        f"{API_URL}/api/v1/secretaria/expedientes/{id_exp_arch}/archivo",
-                        files={
-                            "archivo": (
-                                archivo_up.name,
-                                archivo_up.getvalue(),
-                                archivo_up.type or "application/octet-stream",
-                            )
-                        },
-                        data={"marcar_entregado": str(marcar_ent).lower()},
-                        headers=auth_headers(),
-                        timeout=60,
-                    )
-                if r_up.status_code == 200:
-                    st.session_state.pop("r2_link_activo", None)
-                    st.cache_data.clear()
-                    st.success("Archivo subido y vinculado correctamente.")
-                    st.rerun()
-                else:
-                    st.error(f"Error al subir ({r_up.status_code}): {extraer_error_api(r_up)}")
+        mostrar_visor_adjunto_r2(
+            tipo_recurso="expediente",
+            id_registro=doc_arch["id_exp"],
+            meta_archivo=doc_arch,
+            r2_ok=r2_ok,
+            puede_ed=puede_ed,
+            puede_del=puede_del,
+            key_prefix="sec",
+            estado_doc_actual=doc_arch.get("estado"),
+            bloqueado_cuota=r2_bloqueado,
+        )
 
         if puede_del:
             st.divider()
@@ -322,7 +273,7 @@ def mostrar_secretaria():
                 opciones_del_exp = {
                     f"ID {d['id_exp']} - {d['documento']} ({d['estado']})": d["id_exp"]
                     for d in docs_alumno
-                    if "id_exp" in d
+                    if d.get("id_exp") is not None
                 }
                 if opciones_del_exp:
                     id_exp_sel = selector_con_buscador(
@@ -336,7 +287,9 @@ def mostrar_secretaria():
                             timeout=15,
                         )
                         if r_del.status_code == 200:
-                            st.session_state.pop("r2_link_activo", None)
+                            st.session_state.get("r2_links_activos", {}).pop(
+                                ("expediente", int(id_exp_sel)), None
+                            )
                             st.cache_data.clear()
                             st.success("Registro de expediente eliminado.")
                             st.rerun()

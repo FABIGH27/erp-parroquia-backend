@@ -110,3 +110,20 @@ class ExpedienteUrlResponse(BaseModel):
     archivo_nombre: str
     archivo_mime: str
     archivo_tamano: int
+
+
+class ArchivoAdjuntoResponse(BaseModel):
+    mensaje: str
+    id_registro: int
+    estado: Optional[str] = None
+    archivo_nombre: Optional[str] = None
+    archivo_mime: Optional[str] = None
+    archivo_tamano: Optional[int] = None
+
+
+class ArchivoUrlResponse(BaseModel):
+    url: str
+    expira_en_seg: int
+    archivo_nombre: str
+    archivo_mime: str
+    archivo_tamano: int

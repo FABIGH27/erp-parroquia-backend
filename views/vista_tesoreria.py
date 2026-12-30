@@ -1,14 +1,22 @@
 import pandas as pd
 import streamlit as st
+from utils.adjuntos import (
+    etiqueta_adjunto,
+    mostrar_barra_cuota_r2,
+    mostrar_visor_adjunto_r2,
+)
 from utils.api import (
+    API_URL,
     COLEGIOS_PARROQUIA,
     GRUPOS_OPCIONES,
     api_delete,
     api_get,
     api_post,
+    auth_headers,
     aviso_solo_lectura,
     es_anio_historico,
     extraer_error_api,
+    get_http_session,
     puede_eliminar,
     puede_escribir,
 )
@@ -23,9 +31,19 @@ def _coincide_busqueda(row, query_lower: str) -> bool:
 def mostrar_tesoreria():
     mostrar_encabezado_modulo(
         "Módulo de Tesorería",
-        "Control de aportes, conceptos y recaudación",
+        "Control de aportes, conceptos, comprobantes privados y recaudación",
         "assets/corazon.jpg",
     )
+
+    flash = st.session_state.pop("flash_tesoreria", None)
+    if flash:
+        nivel, texto = flash
+        if nivel == "success":
+            st.success(texto)
+        elif nivel == "warning":
+            st.warning(texto)
+        else:
+            st.error(texto)
 
     solo_lectura_hist = es_anio_historico()
     if solo_lectura_hist:
@@ -33,6 +51,10 @@ def mostrar_tesoreria():
 
     puede_ed = puede_escribir("tesoreria") and not solo_lectura_hist
     puede_del = puede_eliminar("tesoreria") and not solo_lectura_hist
+
+    r2_estado = api_get("/api/v1/tesoreria/r2/estado")
+    r2_ok = bool((r2_estado or {}).get("configurado", False))
+    r2_bloqueado = bool((r2_estado or {}).get("bloqueado", False))
 
     tab_pagos, tab_conceptos = st.tabs(["💵 Registro de Pagos", "⚙️ Catálogo de Conceptos de Pago"])
 
@@ -69,6 +91,8 @@ def mostrar_tesoreria():
             st.info("Aún no hay conceptos de pago registrados para este año.")
 
     with tab_pagos:
+        mostrar_barra_cuota_r2(r2_estado)
+
         if puede_ed:
             lista_jovenes = api_get("/api/v1/catequizandos") or []
             with st.expander("➕ Registrar Nuevo Pago / Aporte", expanded=True):
@@ -93,6 +117,15 @@ def mostrar_tesoreria():
                         concepto_key = c1.selectbox("Concepto de Pago", list(opciones_c.keys()))
                         codigo_boleta = c2.text_input("Código de Boleta Física *", placeholder="Ej: B001-00452")
                         metodo = c3.selectbox("Método de Pago", ["Efectivo", "Yape", "Transferencia"])
+
+                        comprobante_up = None
+                        if r2_ok and not r2_bloqueado:
+                            comprobante_up = st.file_uploader(
+                                "Comprobante / boleta digital (opcional, máx. 5 MB: PDF, JPG, PNG o WEBP)",
+                                type=["pdf", "jpg", "jpeg", "png", "webp"],
+                                key="up_pago_inicial",
+                            )
+
                         btn_pago = st.form_submit_button("Registrar Pago", type="primary")
 
                         if btn_pago:
@@ -115,11 +148,43 @@ def mostrar_tesoreria():
                                     timeout=15,
                                 )
                                 if resp_p.status_code in [200, 201]:
-                                    st.cache_data.clear()
-                                    st.success(
+                                    id_pago_nuevo = resp_p.json().get("id_pago")
+                                    msg_ok = (
                                         f"Pago registrado (S/ {float(conc_obj['monto_base']):.2f} | "
                                         f"Boleta: {codigo_boleta.strip()})."
                                     )
+                                    if comprobante_up is not None and id_pago_nuevo:
+                                        with st.spinner("Optimizando y subiendo comprobante a Cloudflare R2..."):
+                                            r_up = get_http_session().post(
+                                                f"{API_URL}/api/v1/tesoreria/pagos/{id_pago_nuevo}/archivo",
+                                                files={
+                                                    "archivo": (
+                                                        comprobante_up.name,
+                                                        comprobante_up.getvalue(),
+                                                        comprobante_up.type or "application/octet-stream",
+                                                    )
+                                                },
+                                                headers=auth_headers(),
+                                                timeout=60,
+                                            )
+                                        if r_up.status_code in (200, 201):
+                                            st.session_state.get("r2_links_activos", {}).pop(
+                                                ("pago", int(id_pago_nuevo)), None
+                                            )
+                                            st.session_state["flash_tesoreria"] = (
+                                                "success",
+                                                f"{msg_ok} Comprobante adjuntado correctamente.",
+                                            )
+                                        else:
+                                            st.session_state["flash_tesoreria"] = (
+                                                "warning",
+                                                f"{msg_ok} Sin embargo, el comprobante no se pudo subir "
+                                                f"({r_up.status_code}): {extraer_error_api(r_up)}. "
+                                                "Puedes subirlo abajo en Comprobante Digital Privado.",
+                                            )
+                                    else:
+                                        st.session_state["flash_tesoreria"] = ("success", msg_ok)
+                                    st.cache_data.clear()
                                     st.rerun()
                                 else:
                                     st.error(
@@ -135,6 +200,9 @@ def mostrar_tesoreria():
             lista_pagos = data_pagos.get("pagos", [])
             if lista_pagos:
                 df_pagos = pd.DataFrame(lista_pagos)
+                df_pagos["Comprobante"] = [etiqueta_adjunto(p) for p in lista_pagos]
+                cols_ocultar = {"tiene_archivo", "archivo_nombre", "archivo_mime", "archivo_tamano"}
+                df_pagos = df_pagos[[c for c in df_pagos.columns if c not in cols_ocultar]]
 
                 p1, p2, p3, p4 = st.columns(4)
                 conc_pagos = ["Todos"] + sorted(df_pagos["concepto"].unique().tolist())
@@ -157,7 +225,34 @@ def mostrar_tesoreria():
                 st.dataframe(df_pagos, use_container_width=True, hide_index=True)
                 mostrar_botones_exportacion(df_pagos, "reporte_pagos", "Reporte de Tesoreria - Pagos")
 
+                # --- COMPROBANTES DIGITALES (CLOUDFLARE R2) ---
+                st.divider()
+                st.subheader("📎 Comprobante Digital Privado (Cloudflare R2)")
+                opciones_comp = {
+                    f"ID {p['id_pago']} - {p['alumno']} (DNI: {p['dni']}) | {p['concepto']} | "
+                    f"Boleta: {p.get('codigo_boleta', '-')} — {'Con archivo' if p.get('tiene_archivo') else 'Sin adjunto'}": p
+                    for p in lista_pagos
+                }
+                pago_arch_sel = selector_con_buscador(
+                    "Pago para ver/adjuntar comprobante",
+                    opciones_comp,
+                    "comp_pago_r2",
+                    placeholder="Buscar por DNI, alumno, concepto, boleta o ID...",
+                )
+                if pago_arch_sel:
+                    mostrar_visor_adjunto_r2(
+                        tipo_recurso="pago",
+                        id_registro=pago_arch_sel["id_pago"],
+                        meta_archivo=pago_arch_sel,
+                        r2_ok=r2_ok,
+                        puede_ed=puede_ed,
+                        puede_del=puede_del,
+                        key_prefix="tes",
+                        bloqueado_cuota=r2_bloqueado,
+                    )
+
                 if puede_del:
+                    st.divider()
                     with st.expander("🗑️ Anular / Eliminar un Pago"):
                         opciones_pagos = {
                             f"ID {p['id_pago']} - {p['alumno']} (DNI: {p['dni']}) | {p['concepto']} | Boleta: {p.get('codigo_boleta', '-')} (S/ {p['monto']})": p["id_pago"]
@@ -171,12 +266,15 @@ def mostrar_tesoreria():
                         )
                         if id_pago_sel:
                             conf_del = st.checkbox(
-                                "Confirmo que deseo anular definitivamente este pago.",
+                                "Confirmo que deseo anular definitivamente este pago (y su comprobante digital, si existe).",
                                 key=f"chk_del_pago_{id_pago_sel}",
                             )
                             if conf_del and st.button("Anular Pago Seleccionado", key="btn_del_pago"):
                                 r_del = api_delete(f"/api/v1/tesoreria/pagos/{id_pago_sel}", timeout=15)
                                 if r_del.status_code == 200:
+                                    st.session_state.get("r2_links_activos", {}).pop(
+                                        ("pago", int(id_pago_sel)), None
+                                    )
                                     st.cache_data.clear()
                                     st.success("Pago anulado correctamente.")
                                     st.rerun()

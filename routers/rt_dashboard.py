@@ -258,6 +258,10 @@ def exportar_backup_completo(
                 "metodo_pago": p.metodo_pago,
                 "fecha_hora": p.fecha_hora.isoformat() if p.fecha_hora else None,
                 "anio_ciclo": p.anio_ciclo,
+                "archivo_key": p.archivo_key,
+                "archivo_nombre": p.archivo_nombre,
+                "archivo_mime": p.archivo_mime,
+                "archivo_tamano": p.archivo_tamano,
             }
             for p in db.query(models.Pago).all()
         ],
@@ -270,6 +274,10 @@ def exportar_backup_completo(
                 "estado": e.estado,
                 "fecha_rec": e.fecha_rec.isoformat() if e.fecha_rec else None,
                 "anio_ciclo": e.anio_ciclo,
+                "archivo_key": e.archivo_key,
+                "archivo_nombre": e.archivo_nombre,
+                "archivo_mime": e.archivo_mime,
+                "archivo_tamano": e.archivo_tamano,
             }
             for e in db.query(models.Expediente).all()
         ],
@@ -418,6 +426,10 @@ def restaurar_backup_completo(
                     metodo_pago=p["metodo_pago"],
                     fecha_hora=_parse_fecha(p.get("fecha_hora")),
                     anio_ciclo=p.get("anio_ciclo", 2026),
+                    archivo_key=p.get("archivo_key"),
+                    archivo_nombre=p.get("archivo_nombre"),
+                    archivo_mime=p.get("archivo_mime"),
+                    archivo_tamano=p.get("archivo_tamano"),
                 ))
                 c_pag += 1
         db.flush()
@@ -434,6 +446,10 @@ def restaurar_backup_completo(
                     estado=e["estado"],
                     fecha_rec=_parse_fecha(e.get("fecha_rec")),
                     anio_ciclo=e.get("anio_ciclo", 2026),
+                    archivo_key=e.get("archivo_key"),
+                    archivo_nombre=e.get("archivo_nombre"),
+                    archivo_mime=e.get("archivo_mime"),
+                    archivo_tamano=e.get("archivo_tamano"),
                 ))
                 c_exp += 1
         db.commit()

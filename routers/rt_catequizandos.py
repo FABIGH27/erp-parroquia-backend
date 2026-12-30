@@ -14,6 +14,7 @@ from routers.rt_deps import (
     requerir_modulo,
     requerir_solo_admin,
 )
+from utils_r2 import eliminar_objeto_r2
 
 router = APIRouter()
 
@@ -79,6 +80,10 @@ def _construir_ficha_completa(alumno: models.Catequizando, db: Session) -> dict:
             models.Pago.monto,
             models.Pago.metodo_pago,
             models.Pago.fecha_hora,
+            models.Pago.archivo_key,
+            models.Pago.archivo_nombre,
+            models.Pago.archivo_mime,
+            models.Pago.archivo_tamano,
             models.Usuario.nombres.label("registrado_por"),
         )
         .join(models.ConceptoPago, models.Pago.id_concepto == models.ConceptoPago.id_concepto)
@@ -115,6 +120,10 @@ def _construir_ficha_completa(alumno: models.Catequizando, db: Session) -> dict:
             "Método": p.metodo_pago,
             "Fecha y Hora": _a_hora_peru(p.fecha_hora),
             "Registrado por": p.registrado_por or "Sistema",
+            "tiene_archivo": bool(p.archivo_key),
+            "archivo_nombre": p.archivo_nombre,
+            "archivo_mime": p.archivo_mime,
+            "archivo_tamano": p.archivo_tamano,
         }
         for p in pagos_db
     ]
@@ -122,9 +131,14 @@ def _construir_ficha_completa(alumno: models.Catequizando, db: Session) -> dict:
     docs_catalogo = db.query(models.DocumentoRequisito).all()
     exp_db = (
         db.query(
+            models.Expediente.id_exp,
             models.Expediente.id_doc,
             models.Expediente.estado,
             models.Expediente.fecha_rec,
+            models.Expediente.archivo_key,
+            models.Expediente.archivo_nombre,
+            models.Expediente.archivo_mime,
+            models.Expediente.archivo_tamano,
             models.Usuario.nombres.label("registrado_por"),
         )
         .outerjoin(models.Usuario, models.Expediente.id_usuario == models.Usuario.id_usuario)
@@ -137,11 +151,16 @@ def _construir_ficha_completa(alumno: models.Catequizando, db: Session) -> dict:
     for d in docs_catalogo:
         reg = mapa_exp.get(d.id_doc)
         documentos_lista.append({
+            "id_exp": reg.id_exp if reg else None,
             "Documento": d.nombre_doc,
             "Obligatorio": "Sí" if d.es_obligatorio else "No",
             "Estado": reg.estado if reg else "Sin entregar",
             "Fecha Recepción": _a_hora_peru(reg.fecha_rec) if (reg and reg.fecha_rec) else "-",
             "Registrado por": (reg.registrado_por or "Sistema") if reg else "-",
+            "tiene_archivo": bool(reg and reg.archivo_key),
+            "archivo_nombre": reg.archivo_nombre if reg else None,
+            "archivo_mime": reg.archivo_mime if reg else None,
+            "archivo_tamano": reg.archivo_tamano if reg else None,
         })
 
     return {
@@ -347,6 +366,17 @@ def eliminar_catequizando(
             ),
         )
 
+    # Guardamos las claves R2 de sus expedientes antes de borrar en cascada
+    keys_r2_expedientes = [
+        fila[0]
+        for fila in db.query(models.Expediente.archivo_key)
+        .filter(
+            models.Expediente.id_cateq == id_cateq,
+            models.Expediente.archivo_key.isnot(None),
+        )
+        .all()
+    ]
+
     try:
         db.delete(alumno)
         db.commit()
@@ -356,6 +386,10 @@ def eliminar_catequizando(
             status_code=400,
             detail="No se puede eliminar porque tiene pagos registrados. Anula sus pagos primero.",
         )
+
+    for key_exp in keys_r2_expedientes:
+        eliminar_objeto_r2(key_exp)
+
     return {"mensaje": "Catequizando eliminado correctamente."}
 
 
@@ -496,5 +530,11 @@ def consultar_ficha_por_dni(
     ficha = _construir_ficha_completa(alumno, db)
     for campo_privado in ("Celular Joven", "Apoderado 1", "Apoderado 2"):
         ficha["datos"].pop(campo_privado, None)
+    for p in ficha.get("pagos", {}).get("historial", []):
+        for k in ("tiene_archivo", "archivo_nombre", "archivo_mime", "archivo_tamano"):
+            p.pop(k, None)
+    for d in ficha.get("documentos", []):
+        for k in ("id_exp", "tiene_archivo", "archivo_nombre", "archivo_mime", "archivo_tamano"):
+            d.pop(k, None)
     ficha["anio_ciclo"] = alumno.anio_ciclo
     return ficha
