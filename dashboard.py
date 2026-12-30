@@ -244,8 +244,14 @@ if anio_elegido != st.session_state["anio_seleccionado"]:
     st.rerun()
 
 if anio_elegido != anio_activo_srv:
-    st.sidebar.warning(
-        f"👁️ Consultando historial {anio_elegido}. Los nuevos registros se guardan en {anio_activo_srv}."
+    st.sidebar.markdown(
+        f'<div style="background-color:#4A311D; border:1px solid #D4A373; '
+        f'border-left:4px solid #E9B872; border-radius:10px; padding:10px 12px; '
+        f'color:#F5EFE6; font-size:0.86rem; line-height:1.4; margin:6px 0 10px 0;">'
+        f'👁️ <strong>Consultando historial {anio_elegido}</strong> (solo lectura).<br>'
+        f'La operación activa está en <strong>{anio_activo_srv}</strong>.'
+        f'</div>',
+        unsafe_allow_html=True,
     )
 
 if es_super_admin:
