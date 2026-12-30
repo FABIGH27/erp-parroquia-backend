@@ -1,13 +1,27 @@
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import List
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 import models
 import schemas
 import security
 from database import get_db
+from routers.rt_auth import (
+    _LIMITE_LOGIN_DNI,
+    _LIMITE_LOGIN_IP,
+    _LIMITE_LOGIN_PAR,
+    _LIMITE_TMP_USUARIO,
+    _ahora_utc_naive,
+    _es_cuenta_sistema,
+    _limpiar_fallos,
+    _obtener_ip_cliente,
+    _registrar_fallo,
+    _verificar_bloqueo,
+    _verificar_password_seguro,
+)
 from routers.rt_deps import (
     PERU_TZ,
     ROLES_ADMIN,
@@ -22,6 +36,42 @@ from routers.rt_deps import (
 )
 
 router = APIRouter()
+
+TIPOS_ASISTENCIA_MAP = {
+    "catequesis": "Catequesis",
+    "misa": "Misa",
+    "actividad parroquial": "Actividad Parroquial",
+}
+MAX_ITEMS_LOTE = 500
+
+
+def _normalizar_tipo_asistencia(raw: str | None) -> str | None:
+    clave = (raw or "").strip().lower()
+    return TIPOS_ASISTENCIA_MAP.get(clave)
+
+
+def _validar_hora_hhmm(raw: str | None) -> str | None:
+    texto = (raw or "").strip()
+    if not texto:
+        return None
+    partes = texto.split(":")
+    if len(partes) != 2 or not (partes[0].isdigit() and partes[1].isdigit()):
+        raise HTTPException(
+            status_code=400,
+            detail="Formato de hora límite inválido (usa HH:MM, ej: 15:15).",
+        )
+    hh, mm = int(partes[0]), int(partes[1])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise HTTPException(
+            status_code=400,
+            detail="Hora límite fuera de rango (00:00 a 23:59).",
+        )
+    return f"{hh:02d}:{mm:02d}"
+
+
+def _puede_ver_montos_deuda(usuario: models.Usuario) -> bool:
+    permisos = calcular_permisos_efectivos(usuario)
+    return "leer" in permisos.get("tesoreria", [])
 
 
 def _requerir_asistencias_o_resumen_leer(
@@ -48,14 +98,14 @@ def _es_usuario_admin(usuario: models.Usuario) -> bool:
 
 def _parsear_fecha_cliente(raw: str | None) -> datetime:
     if not raw:
-        return datetime.utcnow()
+        return _ahora_utc_naive()
     try:
         dt_cli = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         if dt_cli.tzinfo is not None:
             return dt_cli.astimezone(timezone.utc).replace(tzinfo=None)
         return dt_cli
     except Exception:
-        return datetime.utcnow()
+        return _ahora_utc_naive()
 
 
 def _rango_dia_peru_utc(dt_utc: datetime) -> tuple[datetime, datetime]:
@@ -63,6 +113,35 @@ def _rango_dia_peru_utc(dt_utc: datetime) -> tuple[datetime, datetime]:
     inicio_peru = dt_peru.replace(hour=0, minute=0, second=0, microsecond=0)
     inicio_utc = inicio_peru.astimezone(timezone.utc).replace(tzinfo=None)
     return inicio_utc, inicio_utc + timedelta(days=1)
+
+
+def _buscar_asistencia_duplicada(
+    db: Session,
+    *,
+    id_cateq: int,
+    anio_ciclo: int,
+    tipo_asistencia: str,
+    detalle_evento: str | None,
+    fecha_registro: datetime,
+):
+    query = db.query(models.Asistencia).filter(
+        models.Asistencia.id_cateq == id_cateq,
+        models.Asistencia.anio_ciclo == anio_ciclo,
+        func.lower(models.Asistencia.tipo_asistencia) == tipo_asistencia.strip().lower(),
+    )
+    if detalle_evento:
+        # Cada tema, misa o actividad se contabiliza una sola vez por promoción
+        query = query.filter(
+            func.lower(models.Asistencia.detalle_evento) == detalle_evento.strip().lower()
+        )
+    else:
+        inicio_dia_utc, fin_dia_utc = _rango_dia_peru_utc(fecha_registro)
+        query = query.filter(
+            models.Asistencia.detalle_evento.is_(None),
+            models.Asistencia.fecha_hora >= inicio_dia_utc,
+            models.Asistencia.fecha_hora < fin_dia_utc,
+        )
+    return query.first()
 
 
 def _guardar_historial(
@@ -95,7 +174,7 @@ def _guardar_historial(
         motivo=(motivo or "")[:200] or None,
         metodo_registro=metodo_registro,
         fue_offline=fue_offline,
-        fecha_hora=fecha_hora or datetime.utcnow(),
+        fecha_hora=fecha_hora or _ahora_utc_naive(),
         anio_ciclo=anio_ciclo or obtener_anio_activo(db),
     )
     db.add(reg)
@@ -105,7 +184,7 @@ def _guardar_historial(
 
 @router.get("/api/v1/health", tags=["Móvil APK"])
 def health_check():
-    return {"status": "ok", "hora_utc": datetime.utcnow().isoformat()}
+    return {"status": "ok", "hora_utc": _ahora_utc_naive().isoformat()}
 
 
 @router.post("/api/v1/asistencia", tags=["Logística y Escáner QR"])
@@ -117,7 +196,8 @@ def registrar_asistencia(
     anio_actual = obtener_anio_activo(db)
     identificador = (request.qr_token or request.dni or "-").strip()
     metodo_final = "Manual" if request.metodo_registro.strip().lower() == "manual" else "QR"
-    fecha_registro = _parsear_fecha_cliente(request.fecha_hora_cliente)
+    # En registro online manda el reloj del servidor para evitar desfases o manipulación horaria
+    fecha_registro = _ahora_utc_naive()
     cod_req = (request.codigo_servicio or "").strip().upper()
 
     # 1. Validar código de servicio (ADMIN-LIBRE solo para Administrador/Coordinador)
@@ -126,7 +206,7 @@ def registrar_asistencia(
         codigo_srv = db.query(models.CodigoServicio).filter(
             models.CodigoServicio.codigo == cod_req
         ).first()
-        if not codigo_srv or not codigo_srv.activo or datetime.utcnow() > codigo_srv.expira_en:
+        if not codigo_srv or not codigo_srv.activo or fecha_registro > codigo_srv.expira_en:
             anio_err = (codigo_srv.anio_ciclo if codigo_srv and codigo_srv.anio_ciclo else anio_actual)
             _guardar_historial(
                 db,
@@ -147,8 +227,8 @@ def registrar_asistencia(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Tu código de servicio venció o fue revocado por un Administrador.",
             )
-        tipo_final = codigo_srv.tipo_asistencia
-        detalle_final = codigo_srv.detalle_evento
+        tipo_raw = codigo_srv.tipo_asistencia
+        detalle_raw = codigo_srv.detalle_evento
         anio_operacion = codigo_srv.anio_ciclo or anio_actual
     else:
         if not _es_usuario_admin(usuario_actual):
@@ -172,20 +252,35 @@ def registrar_asistencia(
                 detail="Solo Administradores o Coordinadores pueden registrar asistencias sin código de servicio.",
             )
         cod_req = "ADMIN-LIBRE"
-        tipo_final = request.tipo_asistencia
-        detalle_final = request.detalle_evento
+        tipo_raw = request.tipo_asistencia
+        detalle_raw = request.detalle_evento
         anio_operacion = anio_actual
+
+    tipo_final = _normalizar_tipo_asistencia(tipo_raw)
+    detalle_final = (detalle_raw or "").strip()
+    if not tipo_final:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tipo de asistencia inválido. Usa: Catequesis, Misa o Actividad Parroquial.",
+        )
+    if not detalle_final:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Selecciona el evento o tema específico (ej: Tema 1, Misa 1 o Bienvenida) antes de registrar.",
+        )
 
     # 2. Buscar catequizando en la promoción del código/operación
     alumno = None
-    if request.qr_token:
+    qr_limpio = (request.qr_token or "").strip()
+    dni_limpio = (request.dni or "").strip()
+    if qr_limpio:
         alumno = db.query(models.Catequizando).filter(
-            models.Catequizando.qr_token == request.qr_token.strip(),
+            models.Catequizando.qr_token == qr_limpio,
             models.Catequizando.anio_ciclo == anio_operacion,
         ).first()
-    elif request.dni:
+    elif dni_limpio:
         alumno = db.query(models.Catequizando).filter(
-            models.Catequizando.dni == request.dni.strip(),
+            models.Catequizando.dni == dni_limpio,
             models.Catequizando.anio_ciclo == anio_operacion,
         ).first()
 
@@ -242,18 +337,18 @@ def registrar_asistencia(
                 detail=f"Filtro activo solo para {colegio_filtro}. {nombre_alumno} pertenece a: {colegio_alumno}.",
             )
 
-    # 4. Anti-duplicados estricto (mismo día en Hora Perú, tipo y detalle)
-    inicio_dia_utc, fin_dia_utc = _rango_dia_peru_utc(fecha_registro)
-    ya_registrado = db.query(models.Asistencia).filter(
-        models.Asistencia.id_cateq == alumno.id_cateq,
-        models.Asistencia.anio_ciclo == anio_operacion,
-        models.Asistencia.tipo_asistencia == tipo_final,
-        models.Asistencia.detalle_evento == detalle_final,
-        models.Asistencia.fecha_hora >= inicio_dia_utc,
-        models.Asistencia.fecha_hora < fin_dia_utc,
-    ).first()
+    # 4. Anti-duplicados estricto por evento/tema dentro de toda la promoción
+    ya_registrado = _buscar_asistencia_duplicada(
+        db,
+        id_cateq=alumno.id_cateq,
+        anio_ciclo=anio_operacion,
+        tipo_asistencia=tipo_final,
+        detalle_evento=detalle_final,
+        fecha_registro=fecha_registro,
+    )
 
     if ya_registrado:
+        fecha_prev = _a_hora_peru(ya_registrado.fecha_hora)
         _guardar_historial(
             db,
             id_usuario=usuario_actual.id_usuario,
@@ -264,14 +359,14 @@ def registrar_asistencia(
             tipo_asistencia=tipo_final,
             detalle_evento=detalle_final,
             resultado="Duplicado",
-            motivo=f"Ya tenía asistencia hoy en {tipo_final} ({detalle_final or '-'}).",
+            motivo=f"Ya tenía asistencia en {tipo_final} ({detalle_final}) el {fecha_prev}.",
             metodo_registro=metodo_final,
             fecha_hora=fecha_registro,
             anio_ciclo=anio_operacion,
         )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"{nombre_alumno} ya registró asistencia hoy en {tipo_final}.",
+            detail=f"{nombre_alumno} ya registró asistencia en {tipo_final} ({detalle_final}) el {fecha_prev}.",
         )
 
     # 5. Calcular Presente vs Tardanza en Hora Perú
@@ -313,10 +408,33 @@ def registrar_asistencia(
         anio_ciclo=anio_operacion,
         hacer_commit=False,
     )
-    db.commit()
-    db.refresh(nueva_asistencia)
+    try:
+        db.commit()
+        db.refresh(nueva_asistencia)
+    except IntegrityError:
+        db.rollback()
+        _guardar_historial(
+            db,
+            id_usuario=usuario_actual.id_usuario,
+            codigo_servicio=cod_req,
+            identificador=alumno.dni,
+            nombre_alumno=nombre_alumno,
+            colegio_alumno=colegio_alumno,
+            tipo_asistencia=tipo_final,
+            detalle_evento=detalle_final,
+            resultado="Duplicado",
+            motivo=f"Escaneo simultáneo duplicado en {tipo_final} ({detalle_final}).",
+            metodo_registro=metodo_final,
+            fecha_hora=fecha_registro,
+            anio_ciclo=anio_operacion,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"{nombre_alumno} ya registró asistencia en {tipo_final} ({detalle_final}).",
+        )
 
     # 6. Consultar alertas discretas en la promoción correspondiente
+    ver_montos = _puede_ver_montos_deuda(usuario_actual)
     alertas_pendientes = []
     if (alumno.estado_bautismo or "").strip().lower() == "por bautizar":
         alertas_pendientes.append("Falta bautizarse")
@@ -353,7 +471,10 @@ def registrar_asistencia(
         for c in conceptos:
             pagado = float(pagos_alumno.get(c.id_concepto, 0) or 0)
             if pagado < float(c.monto_base):
-                alertas_pendientes.append(f"Debe {c.nombre_conc} (S/ {float(c.monto_base) - pagado:.2f})")
+                if ver_montos:
+                    alertas_pendientes.append(f"Debe {c.nombre_conc} (S/ {float(c.monto_base) - pagado:.2f})")
+                else:
+                    alertas_pendientes.append(f"Pago pendiente: {c.nombre_conc}")
 
     return {
         "mensaje": "Asistencia registrada correctamente",
@@ -361,7 +482,7 @@ def registrar_asistencia(
         "dni": alumno.dni,
         "colegio": colegio_alumno,
         "tipo_asistencia": tipo_final,
-        "detalle_evento": detalle_final or "-",
+        "detalle_evento": detalle_final,
         "estado": estado_asis,
         "metodo_registro": metodo_final,
         "hora_registro": nueva_asistencia.fecha_hora,
@@ -410,7 +531,10 @@ def listar_asistencias(
                 models.Asistencia.fecha_hora < fin_utc,
             )
         except ValueError:
-            pass
+            raise HTTPException(
+                status_code=400,
+                detail="Formato de fecha inválido (usa YYYY-MM-DD).",
+            )
 
     registros = query.order_by(models.Asistencia.fecha_hora.desc()).all()
     return [
@@ -495,7 +619,10 @@ def listar_historial_escaneos(
                 models.HistorialEscaneo.fecha_hora < fin_utc,
             )
         except ValueError:
-            pass
+            raise HTTPException(
+                status_code=400,
+                detail="Formato de fecha inválido (usa YYYY-MM-DD).",
+            )
 
     if id_usuario:
         query = query.filter(models.HistorialEscaneo.id_usuario == id_usuario)
@@ -529,30 +656,59 @@ def crear_codigo_servicio(
     db: Session = Depends(get_db),
     _: models.Usuario = Depends(requerir_modulo("accesos", "escribir")),
 ):
-    horas = max(1, min(datos.duracion_horas, 4))
-    codigo_gen = f"SRV-{secrets.token_hex(3).upper()}"
-    expira = datetime.utcnow() + timedelta(hours=horas)
+    tipo_final = _normalizar_tipo_asistencia(datos.tipo_asistencia)
+    if not tipo_final:
+        raise HTTPException(
+            status_code=400,
+            detail="Tipo de asistencia inválido. Usa: Catequesis, Misa o Actividad Parroquial.",
+        )
 
-    nuevo = models.CodigoServicio(
-        codigo=codigo_gen,
-        tipo_asistencia=datos.tipo_asistencia.strip(),
-        detalle_evento=(datos.detalle_evento or "").strip() or None,
-        colegio_permitido=(datos.colegio_permitido or "").strip() or "Todos",
-        hora_limite_tardanza=(datos.hora_limite_tardanza or "").strip() or None,
-        expira_en=expira,
-        activo=True,
-        anio_ciclo=obtener_anio_activo(db),
-    )
-    db.add(nuevo)
-    db.commit()
-    db.refresh(nuevo)
+    detalle_limpio = (datos.detalle_evento or "").strip()
+    if not detalle_limpio:
+        raise HTTPException(
+            status_code=400,
+            detail="Selecciona el evento o tema específico (ej: Tema 1, Misa 1 o Bienvenida).",
+        )
+
+    hora_limite = _validar_hora_hhmm(datos.hora_limite_tardanza)
+    horas = max(1, min(datos.duracion_horas, 4))
+    expira = _ahora_utc_naive() + timedelta(hours=horas)
+    anio_actual = obtener_anio_activo(db)
+
+    nuevo = None
+    for _ in range(5):
+        codigo_gen = f"SRV-{secrets.token_hex(4).upper()}"
+        candidato = models.CodigoServicio(
+            codigo=codigo_gen,
+            tipo_asistencia=tipo_final,
+            detalle_evento=detalle_limpio,
+            colegio_permitido=(datos.colegio_permitido or "").strip() or "Todos",
+            hora_limite_tardanza=hora_limite,
+            expira_en=expira,
+            activo=True,
+            anio_ciclo=anio_actual,
+        )
+        db.add(candidato)
+        try:
+            db.commit()
+            db.refresh(candidato)
+            nuevo = candidato
+            break
+        except IntegrityError:
+            db.rollback()
+
+    if nuevo is None:
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo generar un código único. Intenta nuevamente.",
+        )
 
     expira_peru = expira.replace(tzinfo=timezone.utc).astimezone(PERU_TZ)
     return {
         "id_codigo": nuevo.id_codigo,
         "codigo": nuevo.codigo,
         "anio_ciclo": nuevo.anio_ciclo,
-        "evento": f"{nuevo.tipo_asistencia} ({nuevo.detalle_evento})" if nuevo.detalle_evento else nuevo.tipo_asistencia,
+        "evento": f"{nuevo.tipo_asistencia} ({nuevo.detalle_evento})",
         "hora_limite_tardanza": nuevo.hora_limite_tardanza or "Sin límite",
         "expira_peru": expira_peru.strftime("%d/%m/%Y %H:%M"),
     }
@@ -565,7 +721,7 @@ def listar_codigos_servicio(
     _: models.Usuario = Depends(requerir_modulo("accesos", "leer")),
 ):
     anio_obj = anio or obtener_anio_activo(db)
-    ahora = datetime.utcnow()
+    ahora = _ahora_utc_naive()
     codigos = (
         db.query(models.CodigoServicio)
         .filter(models.CodigoServicio.anio_ciclo == anio_obj)
@@ -609,31 +765,42 @@ def revocar_codigo_servicio(
 
 
 @router.post("/api/v1/movil/login", tags=["Móvil APK"])
-def login_movil_con_codigo(req: schemas.LoginMovilRequest, db: Session = Depends(get_db)):
+def login_movil_con_codigo(
+    req: schemas.LoginMovilRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    ip = _obtener_ip_cliente(request)
     dni_limpio = req.dni.strip()
-    usuario = db.query(models.Usuario).filter(models.Usuario.dni == dni_limpio).first()
+    clave_par = f"login_par:{ip}:{dni_limpio}"
+    clave_ip = f"login_ip:{ip}"
+    clave_dni = f"login_dni:{dni_limpio}"
+    _verificar_bloqueo([clave_par, clave_ip, clave_dni])
 
-    if not usuario or not usuario.estado:
-        raise HTTPException(status_code=401, detail="DNI no registrado o usuario inactivo.")
+    usuario = db.query(models.Usuario).filter(
+        models.Usuario.dni == dni_limpio,
+        models.Usuario.estado == True,
+    ).first()
+
+    if (
+        not usuario
+        or _es_cuenta_sistema(usuario)
+        or not _verificar_password_seguro(req.password, usuario.password_hash)
+    ):
+        _registrar_fallo([
+            (clave_par, _LIMITE_LOGIN_PAR),
+            (clave_ip, _LIMITE_LOGIN_IP),
+            (clave_dni, _LIMITE_LOGIN_DNI),
+        ])
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="DNI o contraseña incorrectos.",
+        )
 
     if not usuario.rol:
         raise HTTPException(status_code=403, detail="Esta cuenta no tiene un rol asignado.")
 
-    pass_ok = False
-    try:
-        pass_ok = security.verificar_password(req.password, usuario.password_hash)
-    except Exception:
-        pass_ok = False
-
-    # Migración automática: si aún existía una clave antigua en texto plano, se encripta a bcrypt
-    if not pass_ok and usuario.password_hash == req.password:
-        usuario.password_hash = security.obtener_hash_password(req.password)
-        db.commit()
-        pass_ok = True
-
-    if not pass_ok:
-        raise HTTPException(status_code=401, detail="Contraseña incorrecta.")
-
+    _limpiar_fallos([clave_par, clave_dni])
     rol_norm = normalizar_rol(usuario.rol.nombre_rol)
     nombre_rol = ROLES_OFICIALES[rol_norm][0] if rol_norm in ROLES_OFICIALES else usuario.rol.nombre_rol
     token = security.crear_token_acceso(data={
@@ -667,17 +834,23 @@ def login_movil_con_codigo(req: schemas.LoginMovilRequest, db: Session = Depends
     if not codigo_limpio:
         raise HTTPException(status_code=403, detail="Debes ingresar el Código de Servicio del día.")
 
+    clave_srv = f"srv_usr:{usuario.id_usuario}"
+    _verificar_bloqueo([clave_srv])
+
     cod = db.query(models.CodigoServicio).filter(
         models.CodigoServicio.codigo == codigo_limpio
     ).first()
 
     if not cod or not cod.activo:
+        _registrar_fallo([(clave_srv, _LIMITE_TMP_USUARIO)])
         raise HTTPException(status_code=403, detail="Código de servicio inválido o revocado.")
 
-    ahora = datetime.utcnow()
+    ahora = _ahora_utc_naive()
     if ahora > cod.expira_en:
+        _registrar_fallo([(clave_srv, _LIMITE_TMP_USUARIO)])
         raise HTTPException(status_code=403, detail="El código de servicio ya expiró.")
 
+    _limpiar_fallos([clave_srv])
     segundos_restantes = int((cod.expira_en - ahora).total_seconds())
 
     return {
@@ -728,13 +901,16 @@ def buscar_catequizando_movil(
 def descargar_padron_offline(
     anio: int | None = None,
     db: Session = Depends(get_db),
-    _: models.Usuario = Depends(obtener_usuario_actual),
+    usuario_actual: models.Usuario = Depends(obtener_usuario_actual),
 ):
     """
     Descarga ligera del directorio del año indicado (o activo) incluyendo alertas de bautismo,
-    documentos obligatorios faltantes y deudas para validar sin internet.
+    documentos obligatorios faltantes y estado de pagos para validar sin internet.
+    Solo roles con lectura en Tesorería ven el monto exacto en soles.
     """
     anio_obj = anio or obtener_anio_activo(db)
+    ver_montos = _puede_ver_montos_deuda(usuario_actual)
+
     jovenes = db.query(models.Catequizando).filter(
         models.Catequizando.anio_ciclo == anio_obj
     ).all()
@@ -777,7 +953,10 @@ def descargar_padron_offline(
         for c in conceptos:
             pagado = mapa_pagos.get((j.id_cateq, c.id_concepto), 0.0)
             if pagado < float(c.monto_base):
-                alertas.append(f"Debe {c.nombre_conc} (S/ {float(c.monto_base) - pagado:.2f})")
+                if ver_montos:
+                    alertas.append(f"Debe {c.nombre_conc} (S/ {float(c.monto_base) - pagado:.2f})")
+                else:
+                    alertas.append(f"Pago pendiente: {c.nombre_conc}")
 
         lista_out.append({
             "dni": j.dni,
@@ -793,7 +972,8 @@ def descargar_padron_offline(
     return {
         "anio": anio_obj,
         "total": len(lista_out),
-        "actualizado_peru": _a_hora_peru(datetime.utcnow()),
+        "incluye_montos": ver_montos,
+        "actualizado_peru": _a_hora_peru(_ahora_utc_naive()),
         "catequizandos": lista_out,
     }
 
@@ -806,21 +986,52 @@ def registrar_asistencias_lote(
 ):
     """
     Sincroniza la cola offline en lote respetando el anio_ciclo del código SRV-*:
-    - En tabla asistencias: solo inserta registros válidos y SIN duplicados.
+    - En tabla asistencias: solo inserta registros válidos y SIN duplicados por evento/tema.
     - En tabla historial_escaneos: guarda TODOS los intentos para auditoría.
     """
+    if len(items) > MAX_ITEMS_LOTE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"El lote máximo permitido por sincronización es de {MAX_ITEMS_LOTE} registros.",
+        )
+
+    ahora = _ahora_utc_naive()
     anio_actual = obtener_anio_activo(db)
     es_admin = _es_usuario_admin(usuario_actual)
     registrados = 0
     duplicados = 0
     rechazados = 0
     detalles = []
+    vistos_en_lote: set[tuple[int, int, str, str]] = set()
+    hist_no_asis: list[dict] = []
+    cola_validos: list[dict] = []
 
     for req in items:
         identificador = (req.qr_token or req.dni or "-").strip()
         metodo_final = "Manual" if req.metodo_registro.strip().lower() == "manual" else "QR"
         fecha_registro = _parsear_fecha_cliente(req.fecha_hora_cliente)
         cod_req = (req.codigo_servicio or "").strip().upper()
+
+        if fecha_registro > ahora + timedelta(minutes=10):
+            rechazados += 1
+            motivo = "La fecha del dispositivo está adelantada respecto al servidor."
+            hist_no_asis.append({
+                "id_usuario": usuario_actual.id_usuario,
+                "codigo_servicio": cod_req or "SIN-CODIGO",
+                "identificador": identificador,
+                "nombre_alumno": None,
+                "colegio_alumno": None,
+                "tipo_asistencia": req.tipo_asistencia,
+                "detalle_evento": req.detalle_evento,
+                "resultado": "Fecha inválida",
+                "motivo": motivo,
+                "metodo_registro": metodo_final,
+                "fue_offline": True,
+                "fecha_hora": ahora,
+                "anio_ciclo": anio_actual,
+            })
+            detalles.append({"identificador": identificador, "resultado": "rechazado", "motivo": motivo})
+            continue
 
         codigo_srv = None
         if cod_req and cod_req != "ADMIN-LIBRE":
@@ -831,88 +1042,107 @@ def registrar_asistencias_lote(
                 rechazados += 1
                 anio_err = (codigo_srv.anio_ciclo if codigo_srv and codigo_srv.anio_ciclo else anio_actual)
                 motivo = "Código de servicio revocado o vencido al momento del escaneo."
-                _guardar_historial(
-                    db,
-                    id_usuario=usuario_actual.id_usuario,
-                    codigo_servicio=cod_req,
-                    identificador=identificador,
-                    nombre_alumno=None,
-                    colegio_alumno=None,
-                    tipo_asistencia=req.tipo_asistencia,
-                    detalle_evento=req.detalle_evento,
-                    resultado="Código inválido",
-                    motivo=motivo,
-                    metodo_registro=metodo_final,
-                    fue_offline=True,
-                    fecha_hora=fecha_registro,
-                    anio_ciclo=anio_err,
-                    hacer_commit=False,
-                )
+                hist_no_asis.append({
+                    "id_usuario": usuario_actual.id_usuario,
+                    "codigo_servicio": cod_req,
+                    "identificador": identificador,
+                    "nombre_alumno": None,
+                    "colegio_alumno": None,
+                    "tipo_asistencia": req.tipo_asistencia,
+                    "detalle_evento": req.detalle_evento,
+                    "resultado": "Código inválido",
+                    "motivo": motivo,
+                    "metodo_registro": metodo_final,
+                    "fue_offline": True,
+                    "fecha_hora": fecha_registro,
+                    "anio_ciclo": anio_err,
+                })
                 detalles.append({"identificador": identificador, "resultado": "rechazado", "motivo": motivo})
                 continue
-            tipo_final = codigo_srv.tipo_asistencia
-            detalle_final = codigo_srv.detalle_evento
+            tipo_raw = codigo_srv.tipo_asistencia
+            detalle_raw = codigo_srv.detalle_evento
             anio_operacion = codigo_srv.anio_ciclo or anio_actual
         else:
             if not es_admin:
                 rechazados += 1
                 motivo = "Solo Administradores o Coordinadores pueden registrar sin código de servicio."
-                _guardar_historial(
-                    db,
-                    id_usuario=usuario_actual.id_usuario,
-                    codigo_servicio=cod_req or "SIN-CODIGO",
-                    identificador=identificador,
-                    nombre_alumno=None,
-                    colegio_alumno=None,
-                    tipo_asistencia=req.tipo_asistencia,
-                    detalle_evento=req.detalle_evento,
-                    resultado="Código inválido",
-                    motivo=motivo,
-                    metodo_registro=metodo_final,
-                    fue_offline=True,
-                    fecha_hora=fecha_registro,
-                    anio_ciclo=anio_actual,
-                    hacer_commit=False,
-                )
+                hist_no_asis.append({
+                    "id_usuario": usuario_actual.id_usuario,
+                    "codigo_servicio": cod_req or "SIN-CODIGO",
+                    "identificador": identificador,
+                    "nombre_alumno": None,
+                    "colegio_alumno": None,
+                    "tipo_asistencia": req.tipo_asistencia,
+                    "detalle_evento": req.detalle_evento,
+                    "resultado": "Código inválido",
+                    "motivo": motivo,
+                    "metodo_registro": metodo_final,
+                    "fue_offline": True,
+                    "fecha_hora": fecha_registro,
+                    "anio_ciclo": anio_actual,
+                })
                 detalles.append({"identificador": identificador, "resultado": "rechazado", "motivo": motivo})
                 continue
             cod_req = "ADMIN-LIBRE"
-            tipo_final = req.tipo_asistencia
-            detalle_final = req.detalle_evento
+            tipo_raw = req.tipo_asistencia
+            detalle_raw = req.detalle_evento
             anio_operacion = anio_actual
 
+        tipo_final = _normalizar_tipo_asistencia(tipo_raw)
+        detalle_final = (detalle_raw or "").strip()
+        if not tipo_final or not detalle_final:
+            rechazados += 1
+            motivo = "Falta tipo de asistencia válido o evento/tema específico."
+            hist_no_asis.append({
+                "id_usuario": usuario_actual.id_usuario,
+                "codigo_servicio": cod_req,
+                "identificador": identificador,
+                "nombre_alumno": None,
+                "colegio_alumno": None,
+                "tipo_asistencia": tipo_raw,
+                "detalle_evento": detalle_raw,
+                "resultado": "Datos incompletos",
+                "motivo": motivo,
+                "metodo_registro": metodo_final,
+                "fue_offline": True,
+                "fecha_hora": fecha_registro,
+                "anio_ciclo": anio_operacion,
+            })
+            detalles.append({"identificador": identificador, "resultado": "rechazado", "motivo": motivo})
+            continue
+
         alumno = None
-        if req.qr_token:
+        qr_limpio = (req.qr_token or "").strip()
+        dni_limpio = (req.dni or "").strip()
+        if qr_limpio:
             alumno = db.query(models.Catequizando).filter(
-                models.Catequizando.qr_token == req.qr_token.strip(),
+                models.Catequizando.qr_token == qr_limpio,
                 models.Catequizando.anio_ciclo == anio_operacion,
             ).first()
-        elif req.dni:
+        elif dni_limpio:
             alumno = db.query(models.Catequizando).filter(
-                models.Catequizando.dni == req.dni.strip(),
+                models.Catequizando.dni == dni_limpio,
                 models.Catequizando.anio_ciclo == anio_operacion,
             ).first()
 
         if not alumno:
             rechazados += 1
             motivo = f"QR o DNI no encontrado en la promoción {anio_operacion}."
-            _guardar_historial(
-                db,
-                id_usuario=usuario_actual.id_usuario,
-                codigo_servicio=cod_req,
-                identificador=identificador,
-                nombre_alumno=None,
-                colegio_alumno=None,
-                tipo_asistencia=tipo_final,
-                detalle_evento=detalle_final,
-                resultado="No encontrado",
-                motivo=motivo,
-                metodo_registro=metodo_final,
-                fue_offline=True,
-                fecha_hora=fecha_registro,
-                anio_ciclo=anio_operacion,
-                hacer_commit=False,
-            )
+            hist_no_asis.append({
+                "id_usuario": usuario_actual.id_usuario,
+                "codigo_servicio": cod_req,
+                "identificador": identificador,
+                "nombre_alumno": None,
+                "colegio_alumno": None,
+                "tipo_asistencia": tipo_final,
+                "detalle_evento": detalle_final,
+                "resultado": "No encontrado",
+                "motivo": motivo,
+                "metodo_registro": metodo_final,
+                "fue_offline": True,
+                "fecha_hora": fecha_registro,
+                "anio_ciclo": anio_operacion,
+            })
             detalles.append({"identificador": identificador, "resultado": "rechazado", "motivo": motivo})
             continue
 
@@ -928,23 +1158,21 @@ def registrar_asistencias_lote(
             if colegio_alumno.lower() != colegio_filtro.strip().lower():
                 rechazados += 1
                 motivo = f"Colegio no permitido ({colegio_alumno} != {colegio_filtro})."
-                _guardar_historial(
-                    db,
-                    id_usuario=usuario_actual.id_usuario,
-                    codigo_servicio=cod_req,
-                    identificador=alumno.dni,
-                    nombre_alumno=nombre_alumno,
-                    colegio_alumno=colegio_alumno,
-                    tipo_asistencia=tipo_final,
-                    detalle_evento=detalle_final,
-                    resultado="Bloqueado - Colegio",
-                    motivo=motivo,
-                    metodo_registro=metodo_final,
-                    fue_offline=True,
-                    fecha_hora=fecha_registro,
-                    anio_ciclo=anio_operacion,
-                    hacer_commit=False,
-                )
+                hist_no_asis.append({
+                    "id_usuario": usuario_actual.id_usuario,
+                    "codigo_servicio": cod_req,
+                    "identificador": alumno.dni,
+                    "nombre_alumno": nombre_alumno,
+                    "colegio_alumno": colegio_alumno,
+                    "tipo_asistencia": tipo_final,
+                    "detalle_evento": detalle_final,
+                    "resultado": "Bloqueado - Colegio",
+                    "motivo": motivo,
+                    "metodo_registro": metodo_final,
+                    "fue_offline": True,
+                    "fecha_hora": fecha_registro,
+                    "anio_ciclo": anio_operacion,
+                })
                 detalles.append({
                     "identificador": alumno.dni,
                     "alumno": nombre_alumno,
@@ -953,36 +1181,65 @@ def registrar_asistencias_lote(
                 })
                 continue
 
-        inicio_dia_utc, fin_dia_utc = _rango_dia_peru_utc(fecha_registro)
-        ya_registrado = db.query(models.Asistencia).filter(
-            models.Asistencia.id_cateq == alumno.id_cateq,
-            models.Asistencia.anio_ciclo == anio_operacion,
-            models.Asistencia.tipo_asistencia == tipo_final,
-            models.Asistencia.detalle_evento == detalle_final,
-            models.Asistencia.fecha_hora >= inicio_dia_utc,
-            models.Asistencia.fecha_hora < fin_dia_utc,
-        ).first()
+        clave_evento = (
+            alumno.id_cateq,
+            anio_operacion,
+            tipo_final.lower(),
+            detalle_final.lower(),
+        )
+        if clave_evento in vistos_en_lote:
+            duplicados += 1
+            motivo = f"Registro repetido dentro del mismo lote para {tipo_final} ({detalle_final})."
+            hist_no_asis.append({
+                "id_usuario": usuario_actual.id_usuario,
+                "codigo_servicio": cod_req,
+                "identificador": alumno.dni,
+                "nombre_alumno": nombre_alumno,
+                "colegio_alumno": colegio_alumno,
+                "tipo_asistencia": tipo_final,
+                "detalle_evento": detalle_final,
+                "resultado": "Duplicado",
+                "motivo": motivo,
+                "metodo_registro": metodo_final,
+                "fue_offline": True,
+                "fecha_hora": fecha_registro,
+                "anio_ciclo": anio_operacion,
+            })
+            detalles.append({
+                "identificador": alumno.dni,
+                "alumno": nombre_alumno,
+                "resultado": "duplicado",
+                "motivo": motivo,
+            })
+            continue
 
+        ya_registrado = _buscar_asistencia_duplicada(
+            db,
+            id_cateq=alumno.id_cateq,
+            anio_ciclo=anio_operacion,
+            tipo_asistencia=tipo_final,
+            detalle_evento=detalle_final,
+            fecha_registro=fecha_registro,
+        )
         if ya_registrado:
             duplicados += 1
-            motivo = "Ya tenía asistencia registrada hoy en este evento."
-            _guardar_historial(
-                db,
-                id_usuario=usuario_actual.id_usuario,
-                codigo_servicio=cod_req,
-                identificador=alumno.dni,
-                nombre_alumno=nombre_alumno,
-                colegio_alumno=colegio_alumno,
-                tipo_asistencia=tipo_final,
-                detalle_evento=detalle_final,
-                resultado="Duplicado",
-                motivo=motivo,
-                metodo_registro=metodo_final,
-                fue_offline=True,
-                fecha_hora=fecha_registro,
-                anio_ciclo=anio_operacion,
-                hacer_commit=False,
-            )
+            fecha_prev = _a_hora_peru(ya_registrado.fecha_hora)
+            motivo = f"Ya tenía asistencia en {tipo_final} ({detalle_final}) el {fecha_prev}."
+            hist_no_asis.append({
+                "id_usuario": usuario_actual.id_usuario,
+                "codigo_servicio": cod_req,
+                "identificador": alumno.dni,
+                "nombre_alumno": nombre_alumno,
+                "colegio_alumno": colegio_alumno,
+                "tipo_asistencia": tipo_final,
+                "detalle_evento": detalle_final,
+                "resultado": "Duplicado",
+                "motivo": motivo,
+                "metodo_registro": metodo_final,
+                "fue_offline": True,
+                "fecha_hora": fecha_registro,
+                "anio_ciclo": anio_operacion,
+            })
             detalles.append({
                 "identificador": alumno.dni,
                 "alumno": nombre_alumno,
@@ -1001,44 +1258,87 @@ def registrar_asistencias_lote(
             except Exception:
                 pass
 
-        nueva = models.Asistencia(
-            id_cateq=alumno.id_cateq,
-            id_usuario=usuario_actual.id_usuario,
-            tipo_asistencia=tipo_final,
-            detalle_evento=detalle_final,
-            estado=estado_asis,
-            metodo_registro=metodo_final,
-            fecha_hora=fecha_registro,
-            anio_ciclo=anio_operacion,
-        )
-        db.add(nueva)
-        _guardar_historial(
-            db,
-            id_usuario=usuario_actual.id_usuario,
-            codigo_servicio=cod_req,
-            identificador=alumno.dni,
-            nombre_alumno=nombre_alumno,
-            colegio_alumno=colegio_alumno,
-            tipo_asistencia=tipo_final,
-            detalle_evento=detalle_final,
-            resultado=estado_asis,
-            motivo="Sincronizado desde modo offline.",
-            metodo_registro=metodo_final,
-            fue_offline=True,
-            fecha_hora=fecha_registro,
-            anio_ciclo=anio_operacion,
-            hacer_commit=False,
-        )
-        db.flush()
-        registrados += 1
+        vistos_en_lote.add(clave_evento)
+        detalle_idx = len(detalles)
         detalles.append({
             "identificador": alumno.dni,
             "alumno": nombre_alumno,
             "resultado": "registrado",
             "estado": estado_asis,
         })
+        cola_validos.append({
+            "idx": detalle_idx,
+            "dni": alumno.dni,
+            "alumno": nombre_alumno,
+            "tipo": tipo_final,
+            "detalle": detalle_final,
+            "asis": {
+                "id_cateq": alumno.id_cateq,
+                "id_usuario": usuario_actual.id_usuario,
+                "tipo_asistencia": tipo_final,
+                "detalle_evento": detalle_final,
+                "estado": estado_asis,
+                "metodo_registro": metodo_final,
+                "fecha_hora": fecha_registro,
+                "anio_ciclo": anio_operacion,
+            },
+            "hist": {
+                "id_usuario": usuario_actual.id_usuario,
+                "codigo_servicio": cod_req,
+                "identificador": alumno.dni,
+                "nombre_alumno": nombre_alumno,
+                "colegio_alumno": colegio_alumno,
+                "tipo_asistencia": tipo_final,
+                "detalle_evento": detalle_final,
+                "resultado": estado_asis,
+                "motivo": "Sincronizado desde modo offline.",
+                "metodo_registro": metodo_final,
+                "fue_offline": True,
+                "fecha_hora": fecha_registro,
+                "anio_ciclo": anio_operacion,
+            },
+        })
+        registrados += 1
 
-    db.commit()
+    # Ruta rápida: un solo commit para todo el lote
+    for h_kw in hist_no_asis:
+        _guardar_historial(db, hacer_commit=False, **h_kw)
+    for item in cola_validos:
+        db.add(models.Asistencia(**item["asis"]))
+        _guardar_historial(db, hacer_commit=False, **item["hist"])
+
+    try:
+        db.commit()
+    except IntegrityError:
+        # Si hubo un escaneo simultáneo contra el índice UNIQUE, aislar solo el duplicado
+        db.rollback()
+        if hist_no_asis:
+            for h_kw in hist_no_asis:
+                _guardar_historial(db, hacer_commit=False, **h_kw)
+            db.commit()
+        for item in cola_validos:
+            try:
+                db.add(models.Asistencia(**item["asis"]))
+                _guardar_historial(db, hacer_commit=False, **item["hist"])
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                registrados -= 1
+                duplicados += 1
+                motivo_race = (
+                    f"Duplicado simultáneo detectado en {item['tipo']} ({item['detalle']})."
+                )
+                detalles[item["idx"]] = {
+                    "identificador": item["dni"],
+                    "alumno": item["alumno"],
+                    "resultado": "duplicado",
+                    "motivo": motivo_race,
+                }
+                h_dup = dict(item["hist"])
+                h_dup["resultado"] = "Duplicado"
+                h_dup["motivo"] = motivo_race
+                _guardar_historial(db, hacer_commit=True, **h_dup)
+
     return {
         "total_recibidos": len(items),
         "registrados": registrados,

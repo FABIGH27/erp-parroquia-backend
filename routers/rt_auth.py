@@ -1,7 +1,10 @@
 import secrets
-from datetime import datetime, timedelta
+import threading
+import time
+from collections import deque
+from datetime import datetime, timedelta, timezone
 from typing import List
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel
 from sqlalchemy import func
@@ -24,6 +27,110 @@ from routers.rt_deps import (
 )
 
 router = APIRouter()
+
+# Cuenta interna usada para escaneos por código de servicio APK (SRV-*).
+# Nunca debe permitir inicio de sesión interactivo ni contarse como admin humano.
+DNI_CUENTA_SISTEMA = "00000001"
+
+# --- Limitador ligero de intentos fallidos en memoria (Render WEB_CONCURRENCY=1) ---
+_INTENTOS_LOCK = threading.Lock()
+_INTENTOS_FALLIDOS: dict[str, deque[float]] = {}
+_BLOQUEOS_HASTA: dict[str, float] = {}
+_ULTIMA_LIMPIEZA: float | None = None
+
+_LIMITE_LOGIN_PAR = (8, 600, 300)        # (IP, DNI): 8 fallos en 10 min -> pausa 5 min
+_LIMITE_LOGIN_IP = (30, 600, 300)        # IP global: 30 fallos en 10 min -> pausa 5 min
+_LIMITE_LOGIN_DNI = (25, 900, 300)       # DNI global: 25 fallos en 15 min -> pausa 5 min
+_LIMITE_TMP_USUARIO = (10, 600, 600)     # Usuario: 10 fallos TMP en 10 min -> pausa 10 min
+
+
+def _obtener_ip_cliente(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        primera = xff.split(",")[0].strip()
+        if primera:
+            return primera[:64]
+    if request.client and request.client.host:
+        return request.client.host[:64]
+    return "desconocida"
+
+
+def _limpiar_cache_intentos(ahora: float) -> None:
+    global _ULTIMA_LIMPIEZA
+    if _ULTIMA_LIMPIEZA is not None and ahora - _ULTIMA_LIMPIEZA < 300:
+        return
+    _ULTIMA_LIMPIEZA = ahora
+    claves_bloq = [k for k, hasta in _BLOQUEOS_HASTA.items() if hasta <= ahora]
+    for k in claves_bloq:
+        _BLOQUEOS_HASTA.pop(k, None)
+    claves_vacias = []
+    for k, q in _INTENTOS_FALLIDOS.items():
+        while q and ahora - q[0] > 900:
+            q.popleft()
+        if not q:
+            claves_vacias.append(k)
+    for k in claves_vacias:
+        _INTENTOS_FALLIDOS.pop(k, None)
+
+
+def _verificar_bloqueo(claves: list[str]) -> None:
+    ahora = time.monotonic()
+    with _INTENTOS_LOCK:
+        _limpiar_cache_intentos(ahora)
+        max_espera = 0
+        for clave in claves:
+            hasta = _BLOQUEOS_HASTA.get(clave, 0.0)
+            if hasta > ahora:
+                espera = int(hasta - ahora) + 1
+                if espera > max_espera:
+                    max_espera = espera
+        if max_espera > 0:
+            mins = max(1, (max_espera + 59) // 60)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Demasiados intentos fallidos. Espera aprox. {mins} min e intenta nuevamente.",
+                headers={"Retry-After": str(max_espera)},
+            )
+
+
+def _registrar_fallo(reglas: list[tuple[str, tuple[int, int, int]]]) -> None:
+    ahora = time.monotonic()
+    with _INTENTOS_LOCK:
+        _limpiar_cache_intentos(ahora)
+        for clave, (max_intentos, ventana_seg, bloqueo_seg) in reglas:
+            q = _INTENTOS_FALLIDOS.setdefault(clave, deque())
+            while q and ahora - q[0] > ventana_seg:
+                q.popleft()
+            q.append(ahora)
+            if len(q) >= max_intentos:
+                _BLOQUEOS_HASTA[clave] = ahora + bloqueo_seg
+                q.clear()
+
+
+def _limpiar_fallos(claves: list[str]) -> None:
+    with _INTENTOS_LOCK:
+        for clave in claves:
+            _INTENTOS_FALLIDOS.pop(clave, None)
+            _BLOQUEOS_HASTA.pop(clave, None)
+
+
+def _ahora_utc_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _es_cuenta_sistema(usuario: models.Usuario | None) -> bool:
+    if not usuario:
+        return False
+    return (usuario.dni or "").strip() == DNI_CUENTA_SISTEMA
+
+
+def _verificar_password_seguro(password_plano: str, password_hash: str | None) -> bool:
+    if not password_hash or not password_hash.startswith(("$2a$", "$2b$", "$2y$")):
+        return False
+    try:
+        return bool(security.verificar_password(password_plano, password_hash))
+    except Exception:
+        return False
 
 
 class LoginAdminRequest(BaseModel):
@@ -99,6 +206,7 @@ def _hay_otro_admin_activo(db: Session, id_excluir: int) -> bool:
         .filter(
             models.Usuario.estado == True,
             models.Usuario.id_usuario != id_excluir,
+            models.Usuario.dni != DNI_CUENTA_SISTEMA,
             func.lower(models.Rol.nombre_rol).in_(["administrador", "admin"]),
         )
         .scalar()
@@ -113,13 +221,33 @@ def estado_servidor():
 
 
 @router.post("/login")
-def iniciar_sesion(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+def iniciar_sesion(
+    request: Request,
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db),
+):
+    ip = _obtener_ip_cliente(request)
+    dni_limpio = form_data.username.strip()
+    clave_par = f"login_par:{ip}:{dni_limpio}"
+    clave_ip = f"login_ip:{ip}"
+    clave_dni = f"login_dni:{dni_limpio}"
+    _verificar_bloqueo([clave_par, clave_ip, clave_dni])
+
     usuario = db.query(models.Usuario).filter(
-        models.Usuario.dni == form_data.username.strip(),
+        models.Usuario.dni == dni_limpio,
         models.Usuario.estado == True,
     ).first()
 
-    if not usuario or not security.verificar_password(form_data.password, usuario.password_hash):
+    if (
+        not usuario
+        or _es_cuenta_sistema(usuario)
+        or not _verificar_password_seguro(form_data.password, usuario.password_hash)
+    ):
+        _registrar_fallo([
+            (clave_par, _LIMITE_LOGIN_PAR),
+            (clave_ip, _LIMITE_LOGIN_IP),
+            (clave_dni, _LIMITE_LOGIN_DNI),
+        ])
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="DNI o contraseña incorrectos",
@@ -129,6 +257,7 @@ def iniciar_sesion(form_data: OAuth2PasswordRequestForm = Depends(), db: Session
     if not usuario.rol:
         raise HTTPException(status_code=403, detail="Usuario sin rol asignado.")
 
+    _limpiar_fallos([clave_par, clave_dni])
     token = security.crear_token_acceso(data={
         "sub": usuario.dni,
         "id_rol": usuario.id_rol,
@@ -139,14 +268,37 @@ def iniciar_sesion(form_data: OAuth2PasswordRequestForm = Depends(), db: Session
 
 
 @router.post("/api/v1/admin/login")
-def login_admin(datos: LoginAdminRequest, db: Session = Depends(get_db)):
+def login_admin(
+    request: Request,
+    datos: LoginAdminRequest,
+    db: Session = Depends(get_db),
+):
+    ip = _obtener_ip_cliente(request)
+    dni_limpio = datos.dni.strip()
+    clave_par = f"login_par:{ip}:{dni_limpio}"
+    clave_ip = f"login_ip:{ip}"
+    clave_dni = f"login_dni:{dni_limpio}"
+    _verificar_bloqueo([clave_par, clave_ip, clave_dni])
+
     usuario = db.query(models.Usuario).filter(
-        models.Usuario.dni == datos.dni.strip(),
+        models.Usuario.dni == dni_limpio,
         models.Usuario.estado == True,
     ).first()
 
-    if not usuario:
-        raise HTTPException(status_code=403, detail="Usuario no encontrado o inactivo.")
+    if (
+        not usuario
+        or _es_cuenta_sistema(usuario)
+        or not _verificar_password_seguro(datos.password, usuario.password_hash)
+    ):
+        _registrar_fallo([
+            (clave_par, _LIMITE_LOGIN_PAR),
+            (clave_ip, _LIMITE_LOGIN_IP),
+            (clave_dni, _LIMITE_LOGIN_DNI),
+        ])
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="DNI o contraseña incorrectos.",
+        )
 
     if not usuario.rol:
         raise HTTPException(
@@ -154,17 +306,7 @@ def login_admin(datos: LoginAdminRequest, db: Session = Depends(get_db)):
             detail="Esta cuenta no tiene un rol asignado. Contacta al Administrador.",
         )
 
-    es_valida = security.verificar_password(datos.password, usuario.password_hash)
-
-    # Migración automática de claves antiguas en texto plano a bcrypt
-    if not es_valida and usuario.password_hash == datos.password:
-        usuario.password_hash = security.obtener_hash_password(datos.password)
-        db.commit()
-        es_valida = True
-
-    if not es_valida:
-        raise HTTPException(status_code=401, detail="Contraseña incorrecta.")
-
+    _limpiar_fallos([clave_par, clave_dni])
     rol_norm = normalizar_rol(usuario.rol.nombre_rol)
     nombre_rol = ROLES_OFICIALES[rol_norm][0] if rol_norm in ROLES_OFICIALES else usuario.rol.nombre_rol
     usuario.tmp_modulos = []
@@ -212,7 +354,7 @@ def crear_clave_temporal(
     db: Session = Depends(get_db),
     _: models.Usuario = Depends(requerir_admin),
 ):
-    ahora = datetime.utcnow()
+    ahora = _ahora_utc_naive()
     if datos.duracion == "24h":
         expira = ahora + timedelta(hours=24)
     elif datos.duracion == "48h":
@@ -238,17 +380,30 @@ def crear_clave_temporal(
             ),
         )
 
-    codigo_generado = f"TMP-{secrets.token_hex(3).upper()}"
-    nueva_clave = models.ClaveTemporal(
-        codigo=codigo_generado,
-        modulos_permitidos=",".join(modulos_limpios),
-        solo_lectura=bool(datos.solo_lectura),
-        fecha_expiracion=expira,
-        activa=True,
-    )
-    db.add(nueva_clave)
-    db.commit()
-    db.refresh(nueva_clave)
+    nueva_clave = None
+    for _ in range(5):
+        codigo_generado = f"TMP-{secrets.token_hex(4).upper()}"
+        candidata = models.ClaveTemporal(
+            codigo=codigo_generado,
+            modulos_permitidos=",".join(modulos_limpios),
+            solo_lectura=bool(datos.solo_lectura),
+            fecha_expiracion=expira,
+            activa=True,
+        )
+        db.add(candidata)
+        try:
+            db.commit()
+            db.refresh(candidata)
+            nueva_clave = candidata
+            break
+        except IntegrityError:
+            db.rollback()
+
+    if nueva_clave is None:
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo generar un código único. Intenta nuevamente.",
+        )
 
     return {
         "codigo": nueva_clave.codigo,
@@ -264,7 +419,7 @@ def listar_claves_temporales(
     _: models.Usuario = Depends(requerir_admin),
 ):
     claves = db.query(models.ClaveTemporal).order_by(models.ClaveTemporal.id_clave.desc()).all()
-    ahora = datetime.utcnow()
+    ahora = _ahora_utc_naive()
     resultado = []
     for c in claves:
         vigente = c.activa and (c.fecha_expiracion is None or c.fecha_expiracion > ahora)
@@ -300,21 +455,27 @@ def validar_clave_temporal(
     db: Session = Depends(get_db),
     usuario: models.Usuario = Depends(obtener_usuario_actual),
 ):
+    clave_rl = f"tmp_usr:{usuario.id_usuario}"
+    _verificar_bloqueo([clave_rl])
+
     clave = db.query(models.ClaveTemporal).filter(
         models.ClaveTemporal.codigo == datos.codigo.strip().upper(),
         models.ClaveTemporal.activa == True,
     ).first()
 
     if not clave:
+        _registrar_fallo([(clave_rl, _LIMITE_TMP_USUARIO)])
         raise HTTPException(status_code=401, detail="Clave inválida o revocada.")
 
-    if clave.fecha_expiracion is not None and clave.fecha_expiracion <= datetime.utcnow():
+    if clave.fecha_expiracion is not None and clave.fecha_expiracion <= _ahora_utc_naive():
+        _registrar_fallo([(clave_rl, _LIMITE_TMP_USUARIO)])
         raise HTTPException(status_code=401, detail="Esta clave temporal ya expiró.")
 
     modulos = parsear_modulos_csv(clave.modulos_permitidos)
     if not modulos:
         raise HTTPException(status_code=400, detail="Esta clave no tiene módulos asignados.")
 
+    _limpiar_fallos([clave_rl])
     solo_lectura = bool(clave.solo_lectura)
     usuario.tmp_codigo = clave.codigo
     usuario.tmp_modulos = modulos
@@ -354,6 +515,8 @@ def crear_usuario(
     dni_limpio = datos.dni.strip()
     if len(dni_limpio) != 8 or not dni_limpio.isdigit():
         raise HTTPException(status_code=400, detail="El DNI debe tener exactamente 8 dígitos numéricos.")
+    if dni_limpio == DNI_CUENTA_SISTEMA:
+        raise HTTPException(status_code=400, detail="Ese DNI está reservado para la cuenta interna del sistema.")
     if len(datos.password.strip()) < 6:
         raise HTTPException(status_code=400, detail="La contraseña debe tener al menos 6 caracteres.")
     if not datos.nombre.strip():
@@ -370,12 +533,17 @@ def crear_usuario(
         id_rol=rol_obj.id_rol,
         dni=dni_limpio,
         nombres=datos.nombre.strip(),
-        password_hash=security.obtener_hash_password(datos.password.strip()),
+        password_hash=security.obtener_hash_password(datos.password),
         estado=True,
     )
     db.add(nuevo_usuario)
-    db.commit()
-    db.refresh(nuevo_usuario)
+    try:
+        db.commit()
+        db.refresh(nuevo_usuario)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Ya existe un usuario registrado con ese DNI.")
+
     return {
         "mensaje": "Usuario creado exitosamente",
         "id_usuario": nuevo_usuario.id_usuario,
@@ -414,6 +582,11 @@ def cambiar_estado_usuario(
     usuario = db.query(models.Usuario).filter(models.Usuario.id_usuario == id_usuario).first()
     if not usuario:
         raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+    if _es_cuenta_sistema(usuario):
+        raise HTTPException(
+            status_code=400,
+            detail="La cuenta interna del sistema no puede desactivarse ni modificarse desde aquí.",
+        )
 
     _validar_jerarquia_usuario(actor, nivel_de_rol(usuario))
 
@@ -442,6 +615,11 @@ def cambiar_rol_usuario(
     usuario = db.query(models.Usuario).filter(models.Usuario.id_usuario == id_usuario).first()
     if not usuario:
         raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+    if _es_cuenta_sistema(usuario):
+        raise HTTPException(
+            status_code=400,
+            detail="No se puede cambiar el rol de la cuenta interna del sistema.",
+        )
 
     rol_obj, rol_norm_nuevo, nivel_nuevo = _obtener_o_crear_rol_oficial(db, datos.rol)
     _validar_jerarquia_usuario(actor, nivel_de_rol(usuario))
@@ -472,9 +650,14 @@ def resetear_password_usuario(
     usuario = db.query(models.Usuario).filter(models.Usuario.id_usuario == id_usuario).first()
     if not usuario:
         raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+    if _es_cuenta_sistema(usuario):
+        raise HTTPException(
+            status_code=400,
+            detail="La cuenta interna del sistema no admite contraseña de acceso web.",
+        )
 
     _validar_jerarquia_usuario(actor, nivel_de_rol(usuario))
-    usuario.password_hash = security.obtener_hash_password(datos.password.strip())
+    usuario.password_hash = security.obtener_hash_password(datos.password)
     db.commit()
     return {"mensaje": "Contraseña actualizada correctamente."}
 
@@ -490,6 +673,11 @@ def eliminar_usuario(
     usuario = db.query(models.Usuario).filter(models.Usuario.id_usuario == id_usuario).first()
     if not usuario:
         raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+    if _es_cuenta_sistema(usuario):
+        raise HTTPException(
+            status_code=400,
+            detail="No puedes eliminar la cuenta interna del sistema.",
+        )
 
     if normalizar_rol(usuario.rol.nombre_rol if usuario.rol else "") == "administrador":
         if not _hay_otro_admin_activo(db, id_usuario):

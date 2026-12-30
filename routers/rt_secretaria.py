@@ -134,12 +134,26 @@ def registrar_o_actualizar_expediente(
         models.Expediente.id_doc == documento.id_doc,
     ).first()
 
-    fecha_recepcion = func.now() if exp.estado == "Entregado" else None
-
     if registro:
+        # Si ya estaba entregado con fecha registrada, conservar fecha y usuario originales
+        if (
+            registro.estado == "Entregado"
+            and exp.estado == "Entregado"
+            and registro.fecha_rec is not None
+        ):
+            return {
+                "mensaje": "El expediente ya estaba como 'Entregado'; se conservó la fecha original de recepción.",
+                "id_exp": registro.id_exp,
+                "alumno": f"{alumno.nombres} {alumno.apellidos}",
+                "documento": documento.nombre_doc,
+                "estado": registro.estado,
+                "fecha_rec": _a_hora_peru(registro.fecha_rec),
+                "tiene_archivo": bool(registro.archivo_key),
+            }
+
         registro.estado = exp.estado
         registro.id_usuario = usuario_actual.id_usuario
-        registro.fecha_rec = fecha_recepcion
+        registro.fecha_rec = func.now() if exp.estado == "Entregado" else None
         accion = "actualizado"
     else:
         registro = models.Expediente(
@@ -147,7 +161,7 @@ def registrar_o_actualizar_expediente(
             id_doc=documento.id_doc,
             id_usuario=usuario_actual.id_usuario,
             estado=exp.estado,
-            fecha_rec=fecha_recepcion,
+            fecha_rec=func.now() if exp.estado == "Entregado" else None,
             anio_ciclo=alumno.anio_ciclo,
         )
         db.add(registro)
