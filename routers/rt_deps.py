@@ -3,6 +3,7 @@ from typing import Dict, List, Set
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 import models
 import security
@@ -10,6 +11,7 @@ from database import get_db
 
 PERU_TZ = timezone(timedelta(hours=-5))
 ANIO_DEFAULT = 2026
+DNI_CUENTA_SISTEMA = "00000001"
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
 
@@ -48,6 +50,25 @@ MODULOS_TEMPORALES_VALIDOS: Set[str] = {
     "tesoreria",
     "secretaria",
     "grupos",
+}
+
+NOMBRES_MODULOS_VISIBLES: Dict[str, str] = {
+    "resumen": "Resumen General",
+    "visualizador": "Visualizador General",
+    "directorio": "Directorio de Catequizandos",
+    "asistencias": "Control de Asistencias",
+    "tesoreria": "Tesorería",
+    "secretaria": "Secretaría",
+    "grupos": "Grupos y Salones",
+    "accesos": "Accesos Temporales",
+    "usuarios": "Gestión de Usuarios",
+    "respaldos": "Respaldo y Restauración",
+}
+
+VERBOS_ACCION_VISIBLES: Dict[str, str] = {
+    "leer": "consultar",
+    "escribir": "registrar o editar en",
+    "eliminar": "eliminar registros en",
 }
 
 # Acciones posibles: "leer", "escribir", "eliminar"
@@ -100,6 +121,10 @@ PERMISOS_MATRIZ: Dict[str, Dict[str, Set[str]]] = {
 }
 
 
+def _ahora_utc_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def normalizar_rol(nombre_rol: str | None) -> str:
     limpio = (nombre_rol or "").strip().lower()
     return ALIAS_ROLES.get(limpio, limpio)
@@ -150,7 +175,7 @@ def calcular_permisos_efectivos(usuario: models.Usuario) -> Dict[str, List[str]]
 def obtener_usuario_actual(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
     excepcion_credenciales = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Sesión inválida o expirada. Vuelve a iniciar sesión.",
+        detail="Tu sesión no es válida o ya expiró. Vuelve a iniciar sesión.",
         headers={"WWW-Authenticate": "Bearer"},
     )
     try:
@@ -161,12 +186,25 @@ def obtener_usuario_actual(token: str = Depends(oauth2_scheme), db: Session = De
     except JWTError:
         raise excepcion_credenciales
 
+    dni_limpio = str(dni).strip()
+    if dni_limpio == DNI_CUENTA_SISTEMA:
+        raise excepcion_credenciales
+
     usuario = db.query(models.Usuario).filter(
-        models.Usuario.dni == dni,
+        models.Usuario.dni == dni_limpio,
         models.Usuario.estado == True,
     ).first()
-    if usuario is None:
+    if usuario is None or usuario.rol is None:
         raise excepcion_credenciales
+
+    # Si el token pertenece a una cuenta anterior con el mismo DNI, rechazarlo
+    id_tok = payload.get("id_usuario")
+    if id_tok is not None:
+        try:
+            if int(id_tok) != int(usuario.id_usuario):
+                raise excepcion_credenciales
+        except (ValueError, TypeError):
+            raise excepcion_credenciales
 
     # Si el JWT trae una clave temporal, se valida en vivo contra TiDB (revocación inmediata)
     usuario.tmp_codigo = None
@@ -180,7 +218,7 @@ def obtener_usuario_actual(token: str = Depends(oauth2_scheme), db: Session = De
             models.ClaveTemporal.codigo == str(tmp_codigo).strip().upper(),
             models.ClaveTemporal.activa == True,
         ).first()
-        ahora = datetime.utcnow()
+        ahora = _ahora_utc_naive()
         vigente = (
             clave is not None
             and (clave.fecha_expiracion is None or clave.fecha_expiracion > ahora)
@@ -200,7 +238,7 @@ def requerir_solo_admin(usuario: models.Usuario = Depends(obtener_usuario_actual
     if rol_norm not in ROLES_SUPER_ADMIN:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Operación denegada: exclusiva para Administrador principal.",
+            detail="Esta acción es exclusiva para el Administrador principal.",
         )
     return usuario
 
@@ -210,7 +248,7 @@ def requerir_admin(usuario: models.Usuario = Depends(obtener_usuario_actual)):
     if rol_norm not in ROLES_ADMIN:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Operación denegada: solo Administradores o Coordinadores.",
+            detail="Esta acción solo está permitida para Administradores o Coordinadores.",
         )
     return usuario
 
@@ -228,9 +266,11 @@ def requerir_modulo(modulo: str, accion: str = "leer"):
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Tu clave temporal expiró o fue revocada. Solicita una nueva o vuelve a iniciar sesión.",
             )
+        mod_lbl = NOMBRES_MODULOS_VISIBLES.get(mod_clave, mod_clave)
+        verbo_lbl = VERBOS_ACCION_VISIBLES.get(acc_clave, f"realizar '{acc_clave}' en")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"No tienes permiso de '{acc_clave}' en el módulo '{mod_clave}'.",
+            detail=f"Tu rol no tiene permiso para {verbo_lbl} {mod_lbl}.",
         )
 
     return _validador
@@ -244,7 +284,7 @@ def requerir_roles(roles_permitidos: List[str]):
         if rol_norm not in permitidos:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Operación denegada: privilegios insuficientes.",
+                detail="Tu rol no tiene privilegios suficientes para realizar esta acción.",
             )
         return usuario
 
@@ -262,9 +302,17 @@ def obtener_anio_activo(db: Session) -> int:
     if not cfg:
         cfg = models.ConfiguracionSistema(clave="anio_activo", valor=str(ANIO_DEFAULT))
         db.add(cfg)
-        db.commit()
-        return ANIO_DEFAULT
+        try:
+            db.commit()
+            return ANIO_DEFAULT
+        except IntegrityError:
+            db.rollback()
+            cfg = db.query(models.ConfiguracionSistema).filter(
+                models.ConfiguracionSistema.clave == "anio_activo"
+            ).first()
+            if not cfg:
+                return ANIO_DEFAULT
     try:
         return int(cfg.valor)
-    except ValueError:
+    except (ValueError, TypeError):
         return ANIO_DEFAULT
