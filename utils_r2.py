@@ -166,11 +166,18 @@ def subir_objeto_r2(key: str, contenido: bytes, content_type: str):
             Body=contenido,
             ContentType=content_type,
         )
-    except (ClientError, BotoCoreError) as e:
-        logger.exception("Error subiendo archivo a R2 (%s)", key)
+    except ClientError as e:
+        codigo = e.response.get("Error", {}).get("Code", "ClientError")
+        logger.exception("Error subiendo archivo a R2 (%s): %s", key, codigo)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="No se pudo subir el archivo al almacenamiento privado R2.",
+            detail=f"No se pudo subir el archivo a R2 ({codigo}). Revisa variables R2_* en Render.",
+        ) from e
+    except BotoCoreError as e:
+        logger.exception("Error de conexión con R2 (%s)", key)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="No se pudo conectar con Cloudflare R2. Verifica R2_ACCOUNT_ID en Render.",
         ) from e
 
 
