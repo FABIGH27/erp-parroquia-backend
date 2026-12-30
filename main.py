@@ -1,4 +1,5 @@
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 import models
 from database import engine
@@ -40,6 +41,15 @@ app = FastAPI(
     title="API ERP Parroquia - Confirmación",
     description="Backend centralizado para gestión logística y financiera",
     version="1.0.0"
+)
+
+# Permitir peticiones desde la app Flutter Web (Safari iPhone / navegadores)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # Luego puedes restringirlo al dominio exacto donde subas build/web
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 app.include_router(rt_auth.router)
