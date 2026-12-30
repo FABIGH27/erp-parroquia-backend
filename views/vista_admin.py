@@ -488,11 +488,11 @@ def mostrar_respaldo():
         st.subheader("Generar Respaldo Completo")
         st.write(
             "- **Backup Técnico (`.json`):** Permite restaurar las 8 tablas principales de todas las promociones (`roles`, `usuarios`, `catequizandos`, `conceptos_pago`, `documentos_requisito`, `asistencias`, `pagos` y `expedientes`).\n"
-            "- **Respaldo Legible (`.xlsx`):** Archivo Excel con esas tablas en pestañas separadas para archivo local."
+            "- **Respaldo Legible (`.xlsx`):** Archivo Excel con esas tablas en pestañas separadas para archivo local (omite `password_hash` y conserva `dni`/celulares como texto)."
         )
         st.caption(
             "Nota: las tablas operativas temporales (`claves_temporales`, `codigos_servicio`, `historial_escaneos` y `configuracion_sistema`) "
-            "no se incluyen en el archivo `.json` de restauración."
+            "no se incluyen en el archivo `.json` de restauración. El `.json` guarda solo metadatos/claves de Cloudflare R2 (no las imágenes ni PDFs binarios); resguárdalo en una carpeta privada porque incluye `password_hash`."
         )
 
         if st.button("🔄 Generar Copia de Seguridad Ahora", type="primary", key="btn_gen_bk"):
@@ -512,7 +512,26 @@ def mostrar_respaldo():
                         "usuarios", "roles",
                     ]:
                         df_t = pd.DataFrame(backup_data.get(tabla, []))
-                        df_t.to_excel(writer, index=False, sheet_name=tabla[:31])
+                        if tabla == "usuarios" and "password_hash" in df_t.columns:
+                            df_t = df_t.drop(columns=["password_hash"])
+                        sheet_name = tabla[:31]
+                        df_t.to_excel(writer, index=False, sheet_name=sheet_name)
+
+                        if not df_t.empty:
+                            ws = writer.sheets[sheet_name]
+                            for col_txt in (
+                                "dni",
+                                "celular_joven",
+                                "celular_apoderado_1",
+                                "celular_apoderado_2",
+                            ):
+                                if col_txt in df_t.columns:
+                                    col_idx = df_t.columns.get_loc(col_txt) + 1
+                                    for row_idx in range(2, len(df_t) + 2):
+                                        cell = ws.cell(row=row_idx, column=col_idx)
+                                        if cell.value is not None:
+                                            cell.value = str(cell.value)
+                                        cell.number_format = "@"
                 excel_bytes = excel_buf.getvalue()
 
                 st.success("Copia de seguridad generada correctamente.")
