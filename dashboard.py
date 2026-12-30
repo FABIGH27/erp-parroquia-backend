@@ -336,10 +336,17 @@ if not es_super_admin:
     tmp_info = st.session_state.get("tmp_info")
     if st.session_state.get("acceso_temporal") and tmp_info:
         modo_lbl = "Solo lectura" if tmp_info.get("tmp_solo_lectura") else "Lectura y registro"
-        st.sidebar.info(
-            f"🔓 Clave temporal **{tmp_info.get('tmp_codigo')}**\n\n"
-            f"Módulos: `{', '.join(tmp_info.get('tmp_modulos', []))}`\n\n"
-            f"Modo: **{modo_lbl}** • Expira: {tmp_info.get('tmp_expira_peru', '-')}"
+        mods_lbl = ", ".join(tmp_info.get("tmp_modulos", [])) or "-"
+        st.sidebar.markdown(
+            f'<div style="background-color:#2F3A32; border:1px solid #7CA982; '
+            f'border-left:4px solid #A3C9A8; border-radius:10px; padding:10px 12px; '
+            f'color:#F5EFE6; font-size:0.85rem; line-height:1.4; margin-bottom:10px;">'
+            f'🔓 <strong>Clave temporal {tmp_info.get("tmp_codigo")}</strong><br>'
+            f'Módulos: <code>{mods_lbl}</code><br>'
+            f'Modo: <strong>{modo_lbl}</strong><br>'
+            f'Expira: {tmp_info.get("tmp_expira_peru", "-")}'
+            f'</div>',
+            unsafe_allow_html=True,
         )
         if st.sidebar.button("Quitar clave temporal", use_container_width=True):
             st.session_state["access_token"] = st.session_state.get("base_access_token", "")
