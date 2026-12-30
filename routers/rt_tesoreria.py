@@ -1,5 +1,7 @@
+from decimal import Decimal, InvalidOperation
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 import models
 import schemas
@@ -23,6 +25,16 @@ from utils_r2 import (
 )
 
 router = APIRouter(dependencies=[Depends(obtener_usuario_actual)])
+
+METODOS_PAGO_MAP = {
+    "efectivo": "Efectivo",
+    "yape": "Yape",
+    "transferencia": "Transferencia",
+}
+
+
+def _normalizar_metodo_pago(raw: str | None) -> str | None:
+    return METODOS_PAGO_MAP.get((raw or "").strip().lower())
 
 
 def _requerir_tesoreria_o_resumen_leer(
@@ -70,12 +82,16 @@ def crear_concepto(
     nombre_limpio = (concepto.nombre_conc or "").strip()
     if not nombre_limpio:
         raise HTTPException(status_code=400, detail="Ingresa el nombre del concepto de pago.")
-    if float(concepto.monto_base) <= 0:
+    try:
+        monto_dec = Decimal(str(concepto.monto_base))
+    except (InvalidOperation, ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="El monto base no es válido.")
+    if not monto_dec.is_finite() or monto_dec <= 0:
         raise HTTPException(status_code=400, detail="El monto base debe ser mayor a 0.")
 
     anio_actual = obtener_anio_activo(db)
     existe = db.query(models.ConceptoPago).filter(
-        models.ConceptoPago.nombre_conc == nombre_limpio,
+        func.lower(models.ConceptoPago.nombre_conc) == nombre_limpio.lower(),
         models.ConceptoPago.anio_ciclo == anio_actual,
     ).first()
     if existe:
@@ -83,12 +99,17 @@ def crear_concepto(
 
     nuevo = models.ConceptoPago(
         nombre_conc=nombre_limpio,
-        monto_base=concepto.monto_base,
+        monto_base=monto_dec,
         anio_ciclo=anio_actual,
     )
     db.add(nuevo)
-    db.commit()
-    db.refresh(nuevo)
+    try:
+        db.commit()
+        db.refresh(nuevo)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Ese concepto de pago ya existe en este año.")
+
     return {
         "mensaje": "Concepto creado",
         "id_concepto": nuevo.id_concepto,
@@ -114,6 +135,20 @@ def registrar_pago(
     db: Session = Depends(get_db),
     usuario_actual: models.Usuario = Depends(requerir_modulo("tesoreria", "escribir")),
 ):
+    codigo_boleta = (pago.codigo_boleta or "").strip().upper()
+    if not codigo_boleta:
+        raise HTTPException(
+            status_code=400,
+            detail="Ingresa el código de la boleta física (ej: B001-00452).",
+        )
+
+    metodo_final = _normalizar_metodo_pago(pago.metodo_pago)
+    if not metodo_final:
+        raise HTTPException(
+            status_code=400,
+            detail="Método de pago inválido. Usa: Efectivo, Yape o Transferencia.",
+        )
+
     anio_actual = obtener_anio_activo(db)
     alumno = db.query(models.Catequizando).filter(
         models.Catequizando.dni == pago.dni_catequizando.strip(),
@@ -140,27 +175,75 @@ def registrar_pago(
             ),
         )
 
-    monto_final = float(concepto.monto_base)
+    # Sin pagos por cuotas: un concepto solo puede pagarse una vez por catequizando y promoción
+    pago_existente = db.query(models.Pago).filter(
+        models.Pago.id_cateq == alumno.id_cateq,
+        models.Pago.id_concepto == concepto.id_concepto,
+        models.Pago.anio_ciclo == alumno.anio_ciclo,
+    ).first()
+    if pago_existente:
+        fecha_prev = _a_hora_peru(pago_existente.fecha_hora)
+        boleta_prev = pago_existente.codigo_boleta or "-"
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"{alumno.nombres} {alumno.apellidos} ya tiene pagado '{concepto.nombre_conc}' "
+                f"(Boleta: {boleta_prev}, fecha: {fecha_prev})."
+            ),
+        )
+
+    # Opción A: misma boleta permitida solo para el mismo catequizando (ej: varios conceptos juntos)
+    boleta_otro = (
+        db.query(
+            models.Pago.id_pago,
+            models.Catequizando.dni,
+            models.Catequizando.nombres,
+            models.Catequizando.apellidos,
+        )
+        .join(models.Catequizando, models.Pago.id_cateq == models.Catequizando.id_cateq)
+        .filter(
+            models.Pago.anio_ciclo == alumno.anio_ciclo,
+            models.Pago.codigo_boleta.is_not(None),
+            func.lower(models.Pago.codigo_boleta) == codigo_boleta.lower(),
+            models.Pago.id_cateq != alumno.id_cateq,
+        )
+        .first()
+    )
+    if boleta_otro:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"La boleta '{codigo_boleta}' ya fue registrada para otro catequizando: "
+                f"{boleta_otro.nombres} {boleta_otro.apellidos} (DNI: {boleta_otro.dni})."
+            ),
+        )
 
     nuevo_pago = models.Pago(
         id_cateq=alumno.id_cateq,
         id_usuario=usuario_actual.id_usuario,
         id_concepto=concepto.id_concepto,
-        monto=monto_final,
-        codigo_boleta=(pago.codigo_boleta or "").strip() or None,
-        metodo_pago=pago.metodo_pago,
+        monto=concepto.monto_base,
+        codigo_boleta=codigo_boleta,
+        metodo_pago=metodo_final,
         anio_ciclo=alumno.anio_ciclo,
     )
     db.add(nuevo_pago)
-    db.commit()
-    db.refresh(nuevo_pago)
+    try:
+        db.commit()
+        db.refresh(nuevo_pago)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"No se pudo registrar el pago porque '{concepto.nombre_conc}' ya fue cobrado para este catequizando.",
+        )
 
     return {
         "mensaje": "Pago registrado correctamente",
         "id_pago": nuevo_pago.id_pago,
         "alumno": f"{alumno.nombres} {alumno.apellidos}",
         "concepto": concepto.nombre_conc,
-        "codigo_boleta": nuevo_pago.codigo_boleta or "-",
+        "codigo_boleta": nuevo_pago.codigo_boleta,
         "monto": float(nuevo_pago.monto),
         "metodo_pago": nuevo_pago.metodo_pago,
         "fecha_hora": _a_hora_peru(nuevo_pago.fecha_hora),
@@ -203,9 +286,7 @@ def listar_pagos(
         .all()
     )
 
-    total = db.query(func.sum(models.Pago.monto)).filter(
-        models.Pago.anio_ciclo == anio_obj
-    ).scalar() or 0
+    total = sum((Decimal(str(r.monto)) for r in registros if r.monto is not None), Decimal("0"))
 
     return {
         "total_recaudado": float(total),
@@ -242,7 +323,7 @@ def subir_comprobante_pago(
     id_pago: int,
     archivo: UploadFile = File(...),
     db: Session = Depends(get_db),
-    usuario_actual: models.Usuario = Depends(requerir_modulo("tesoreria", "escribir")),
+    _: models.Usuario = Depends(requerir_modulo("tesoreria", "escribir")),
 ):
     pago = db.query(models.Pago).filter(models.Pago.id_pago == id_pago).first()
     if not pago:
@@ -280,7 +361,7 @@ def subir_comprobante_pago(
         pago.archivo_nombre = nombre_limpio
         pago.archivo_mime = mime_real
         pago.archivo_tamano = len(contenido)
-        pago.id_usuario = usuario_actual.id_usuario
+        # Conserva pago.id_usuario original para mantener auditoría de quién cobró el dinero
         db.commit()
         db.refresh(pago)
     except Exception:
