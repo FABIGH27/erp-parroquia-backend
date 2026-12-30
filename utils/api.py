@@ -5,6 +5,36 @@ from datetime import datetime, timedelta, timezone
 API_URL = "https://erp-parroquia-api.onrender.com"
 PERU_TZ = timezone(timedelta(hours=-5))
 
+_MENSAJES_POR_CODIGO = {
+    400: "Los datos enviados no son válidos. Revisa los campos e intenta nuevamente.",
+    401: "Tu sesión no es válida o ya expiró. Cierra sesión y vuelve a ingresar.",
+    403: "Tu rol no tiene permiso para realizar esta acción.",
+    404: "No se encontró el registro o recurso solicitado.",
+    405: "Operación no permitida por el servidor.",
+    408: "El servidor tardó demasiado en responder. Espera unos segundos e intenta de nuevo.",
+    409: "Conflicto de datos: el registro ya existe o ya fue procesado anteriormente.",
+    413: "El archivo supera el tamaño máximo permitido (5 MB).",
+    422: "Revisa los campos obligatorios y el formato de los datos ingresados.",
+    429: "Demasiados intentos seguidos. Espera unos minutos e intenta nuevamente.",
+    500: "Ocurrió un error interno en el servidor. Intenta nuevamente en unos segundos; si persiste, avisa al administrador.",
+    502: "El servidor se está iniciando o no está disponible temporalmente. Espera 15–30 segundos y vuelve a intentar.",
+    503: "El servidor o la base de datos no están disponibles temporalmente. Espera unos segundos y reintenta.",
+    504: "El servidor tardó demasiado en responder. Espera 15–30 segundos y vuelve a intentar.",
+}
+
+_TRADUCCIONES_TEXTO_EN = {
+    "internal server error": _MENSAJES_POR_CODIGO[500],
+    "bad gateway": _MENSAJES_POR_CODIGO[502],
+    "service unavailable": _MENSAJES_POR_CODIGO[503],
+    "gateway timeout": _MENSAJES_POR_CODIGO[504],
+    "not found": _MENSAJES_POR_CODIGO[404],
+    "unauthorized": _MENSAJES_POR_CODIGO[401],
+    "not authenticated": _MENSAJES_POR_CODIGO[401],
+    "forbidden": _MENSAJES_POR_CODIGO[403],
+    "method not allowed": _MENSAJES_POR_CODIGO[405],
+    "bad request": _MENSAJES_POR_CODIGO[400],
+}
+
 
 def ahora_peru() -> datetime:
     return datetime.now(PERU_TZ)
@@ -84,14 +114,76 @@ def api_delete(ruta: str, params=None, timeout: int = 30):
     )
 
 
+def _humanizar_texto_error(texto: str, status_code: int | None = None) -> str:
+    limpio = (texto or "").strip()
+    if not limpio:
+        return _MENSAJES_POR_CODIGO.get(status_code, "")
+    lower = limpio.lower()
+    if "<html" in lower or "<!doctype" in lower:
+        return _MENSAJES_POR_CODIGO.get(status_code, "")
+    if lower in _TRADUCCIONES_TEXTO_EN:
+        return _TRADUCCIONES_TEXTO_EN[lower]
+    if len(limpio) > 400:
+        return _MENSAJES_POR_CODIGO.get(status_code, limpio[:350] + "...")
+    return limpio
+
+
+def _formatear_lista_validacion(items: list) -> str:
+    mensajes = []
+    for err in items:
+        if not isinstance(err, dict):
+            continue
+        loc = [str(p) for p in err.get("loc", []) if str(p) not in {"body", "query", "path", "form"}]
+        campo = loc[-1].replace("_", " ").capitalize() if loc else "campo"
+        tipo = str(err.get("type", ""))
+        if tipo == "missing":
+            m = f"Falta completar '{campo}'."
+        else:
+            m = f"Revisa el valor de '{campo}'."
+        if m not in mensajes:
+            mensajes.append(m)
+    return " ".join(mensajes[:3]) if mensajes else _MENSAJES_POR_CODIGO[422]
+
+
 def extraer_error_api(resp, fallback: str = "Ocurrió un error inesperado.") -> str:
+    if resp is None:
+        return fallback
+    if isinstance(resp, requests.exceptions.Timeout):
+        return (
+            "El servidor tardó demasiado en responder (puede estar despertando). "
+            "Espera 15–30 segundos y vuelve a intentar."
+        )
+    if isinstance(resp, requests.exceptions.ConnectionError):
+        return "No se pudo conectar con el servidor. Revisa tu conexión a internet e intenta nuevamente."
+    if isinstance(resp, Exception):
+        return fallback
+
+    status_code = getattr(resp, "status_code", None)
     try:
         data = resp.json()
-        if isinstance(data, dict) and data.get("detail"):
-            return str(data["detail"])
+        if isinstance(data, dict):
+            raw_detail = data.get("detail")
+            codigo_err = str(data.get("codigo_error") or "").strip()
+            msg = ""
+            if isinstance(raw_detail, list):
+                msg = _formatear_lista_validacion(raw_detail)
+            elif raw_detail is not None:
+                msg = _humanizar_texto_error(str(raw_detail), status_code)
+            elif data.get("mensaje"):
+                msg = _humanizar_texto_error(str(data["mensaje"]), status_code)
+
+            if msg:
+                if codigo_err and codigo_err not in msg:
+                    msg = f"{msg} (Código: {codigo_err})"
+                return msg
     except Exception:
         pass
-    return resp.text or fallback
+
+    texto_plano = _humanizar_texto_error(getattr(resp, "text", ""), status_code)
+    if texto_plano:
+        return texto_plano
+
+    return _MENSAJES_POR_CODIGO.get(status_code, fallback)
 
 
 def es_super_admin() -> bool:

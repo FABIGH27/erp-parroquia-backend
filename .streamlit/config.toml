@@ -4,3 +4,6 @@ backgroundColor = "#F5EFE6"
 secondaryBackgroundColor = "#FFFFFF"
 textColor = "#2E2018"
 font = "sans serif"
+
+[server]
+maxUploadSize = 5
