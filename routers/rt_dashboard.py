@@ -431,24 +431,32 @@ def restaurar_backup_completo(
         raise HTTPException(status_code=500, detail=f"Error al restaurar backup: {str(e)}")
 
 
-@router.get("/api/v1/admin/ciclos", tags=["Seguridad y Accesos"])
-def listar_ciclos_disponibles(db: Session = Depends(get_db)):
-    anio_activo = obtener_anio_activo(db)
-    anios_db = {
-        r[0]
-        for r in db.query(models.Catequizando.anio_ciclo).distinct().all()
-        if r[0] is not None
-    }
-    anios_db.add(anio_activo)
-    return {
-        "anio_activo": anio_activo,
-        "anios_disponibles": sorted(anios_db, reverse=True),
-    }
-
-
 class AnioActivoUpdate(BaseModel):
     anio: int
     confirmacion: str = ""
+
+
+@router.get("/api/v1/admin/ciclos", tags=["Seguridad y Accesos"])
+def listar_ciclos_disponibles(db: Session = Depends(get_db)):
+    anio_activo = obtener_anio_activo(db)
+    rows = (
+        db.query(
+            models.Catequizando.anio_ciclo,
+            func.count(models.Catequizando.id_cateq),
+        )
+        .filter(models.Catequizando.anio_ciclo.isnot(None))
+        .group_by(models.Catequizando.anio_ciclo)
+        .all()
+    )
+    conteos = {int(anio): int(total) for anio, total in rows}
+    anios_db = set(conteos.keys())
+    anios_db.add(anio_activo)
+    ordenados = sorted(anios_db, reverse=True)
+    return {
+        "anio_activo": anio_activo,
+        "anios_disponibles": ordenados,
+        "conteos_por_anio": {str(a): conteos.get(a, 0) for a in ordenados},
+    }
 
 
 @router.put("/api/v1/admin/anio-activo", tags=["Seguridad y Accesos"])
@@ -475,6 +483,7 @@ def actualizar_anio_activo(
             detail=f"Confirmación requerida. Escribe exactamente: {esperado}",
         )
 
+    # Permite volver siempre a cualquier año que ya tenga catequizandos registrados
     existe_en_db = db.query(models.Catequizando.id_cateq).filter(
         models.Catequizando.anio_ciclo == datos.anio
     ).first() is not None
@@ -494,15 +503,16 @@ def actualizar_anio_activo(
     else:
         db.add(models.ConfiguracionSistema(clave="anio_activo", valor=str(datos.anio)))
 
-    # Evita que códigos SRV activos del ciclo anterior sigan registrando en el nuevo año
-    revocados = db.query(models.CodigoServicio).filter(
+    ahora = datetime.utcnow()
+    codigos_activos_otro_anio = db.query(func.count(models.CodigoServicio.id_codigo)).filter(
         models.CodigoServicio.anio_ciclo != datos.anio,
         models.CodigoServicio.activo == True,
-    ).update({"activo": False}, synchronize_session=False)
+        models.CodigoServicio.expira_en > ahora,
+    ).scalar() or 0
 
     db.commit()
     return {
         "mensaje": f"Año operativo actualizado de {anio_actual} a {datos.anio}",
         "anio_activo": datos.anio,
-        "codigos_apk_revocados": revocados,
+        "codigos_apk_activos_otro_anio": int(codigos_activos_otro_anio),
     }

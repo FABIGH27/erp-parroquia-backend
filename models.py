@@ -1,8 +1,20 @@
-from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, DateTime, BigInteger, Numeric, Enum, TIMESTAMP
-from sqlalchemy.sql import func
-from sqlalchemy.orm import relationship
-from database import Base
 from datetime import datetime
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Column,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    TIMESTAMP,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import relationship
+from sqlalchemy.sql import func
+from database import Base
 
 
 class Rol(Base):
@@ -12,7 +24,6 @@ class Rol(Base):
     nombre_rol = Column(String(50), unique=True, nullable=False)
     nivel_acceso = Column(Integer, nullable=False)
 
-    # Relación bidireccional con la tabla usuarios
     usuarios = relationship("Usuario", back_populates="rol")
 
 
@@ -26,17 +37,21 @@ class Usuario(Base):
     password_hash = Column(String(255), nullable=False)
     estado = Column(Boolean, default=True)
 
-    # Relación bidireccional con la tabla roles
     rol = relationship("Rol", back_populates="usuarios")
+
 
 class Catequizando(Base):
     __tablename__ = "catequizandos"
+    __table_args__ = (
+        UniqueConstraint("dni", "anio_ciclo", name="uq_cateq_dni_anio"),
+        UniqueConstraint("qr_token", "anio_ciclo", name="uq_cateq_qr_anio"),
+    )
 
     id_cateq = Column(Integer, primary_key=True, autoincrement=True)
-    dni = Column(String(8), unique=True, nullable=False)
+    dni = Column(String(8), nullable=False)
     nombres = Column(String(100), nullable=False)
     apellidos = Column(String(100), nullable=False)
-    qr_token = Column(String(64), unique=True, index=True)
+    qr_token = Column(String(64), nullable=True)
     colegio = Column(String(60), nullable=True)  # Mercedes, Politécnico, etc.
     estado_bautismo = Column(String(30), default="Bautizado")  # "Bautizado" o "Por bautizar"
     celular_joven = Column(String(20), nullable=True)
@@ -52,29 +67,26 @@ class Catequizando(Base):
 class Asistencia(Base):
     __tablename__ = "asistencias"
 
-    # Cambiamos id_asistencia por id_asis para que coincida con tu SQL
     id_asis = Column(Integer, primary_key=True, autoincrement=True)
-
     id_cateq = Column(Integer, ForeignKey("catequizandos.id_cateq", ondelete="CASCADE"), nullable=False)
     id_usuario = Column(Integer, ForeignKey("usuarios.id_usuario", ondelete="RESTRICT"), nullable=False)
-
     fecha_hora = Column(DateTime(timezone=True), server_default=func.now())
     estado = Column(String(20), default="Presente")
-
-    # Relación para facilitar consultas
     catequizando = relationship("Catequizando")
-
     tipo_asistencia = Column(String(50), default="Catequesis", nullable=False)
     detalle_evento = Column(String(100), nullable=True)
-
     metodo_registro = Column(String(20), default="QR")  # "QR" o "Manual"
     anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
 
+
 class ConceptoPago(Base):
     __tablename__ = "conceptos_pago"
+    __table_args__ = (
+        UniqueConstraint("nombre_conc", "anio_ciclo", name="uq_concepto_nombre_anio"),
+    )
 
     id_concepto = Column(Integer, primary_key=True, autoincrement=True)
-    nombre_conc = Column(String(100), unique=True, nullable=False)
+    nombre_conc = Column(String(100), nullable=False)
     monto_base = Column(Numeric(10, 2), nullable=False)
     anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
 
@@ -91,6 +103,7 @@ class Pago(Base):
     metodo_pago = Column(Enum("Efectivo", "Yape", "Transferencia"), nullable=False)
     fecha_hora = Column(TIMESTAMP, server_default=func.now())
     anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
+
 
 class DocumentoRequisito(Base):
     __tablename__ = "documentos_requisito"
@@ -111,6 +124,7 @@ class Expediente(Base):
     fecha_rec = Column(TIMESTAMP, nullable=True, default=None)
     anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
 
+
 class ClaveTemporal(Base):
     __tablename__ = "claves_temporales"
 
@@ -119,6 +133,7 @@ class ClaveTemporal(Base):
     fecha_expiracion = Column(DateTime, nullable=True)
     activa = Column(Boolean, default=True, nullable=False)
     creado_en = Column(DateTime, default=func.now())
+
 
 class CodigoServicio(Base):
     __tablename__ = "codigos_servicio"
@@ -133,6 +148,7 @@ class CodigoServicio(Base):
     activo = Column(Boolean, default=True)
     colegio_permitido = Column(String(60), default="Todos")  # "Todos" o un colegio específico
     anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
+
 
 class HistorialEscaneo(Base):
     __tablename__ = "historial_escaneos"
@@ -151,6 +167,7 @@ class HistorialEscaneo(Base):
     fue_offline = Column(Boolean, default=False)
     fecha_hora = Column(DateTime, default=datetime.utcnow)
     anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
+
 
 class ConfiguracionSistema(Base):
     __tablename__ = "configuracion_sistema"
