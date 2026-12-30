@@ -3,22 +3,31 @@ import pandas as pd
 import qrcode
 import streamlit as st
 from utils.api import (
+    COLEGIOS_PARROQUIA,
+    ESTADOS_BAUTISMO,
+    GRUPOS_OPCIONES,
+    SALONES_OPCIONES,
     ahora_peru,
     api_delete,
     api_get,
     api_post,
     api_put,
-    COLEGIOS_PARROQUIA,
-    ESTADOS_BAUTISMO,
-    GRUPOS_OPCIONES,
-    SALONES_OPCIONES,
+    aviso_solo_lectura,
+    es_anio_historico,
+    extraer_error_api,
+    puede_eliminar,
+    puede_escribir,
 )
 from utils.estilos import mostrar_encabezado_modulo, selector_con_buscador
 from utils.reportes import (
-    mostrar_botones_exportacion,
     generar_carnet_individual_pdf,
     generar_carnets_bloque_pdf,
+    mostrar_botones_exportacion,
 )
+
+
+def _coincide_busqueda(row, query_lower: str) -> bool:
+    return query_lower in " ".join(row.astype(str).str.lower().tolist())
 
 
 def mostrar_directorio():
@@ -28,66 +37,72 @@ def mostrar_directorio():
         "assets/san_francisco.jpg",
     )
 
-    with st.expander("➕ Registrar Nuevo Catequizando"):
-        with st.form("form_nuevo_catequizando", clear_on_submit=True):
-            c1, c2, c3 = st.columns(3)
-            dni_nuevo = c1.text_input("DNI del Joven (8 dígitos) *", max_chars=8)
-            nombres_nuevo = c2.text_input("Nombres *")
-            apellidos_nuevo = c3.text_input("Apellidos *")
+    solo_lectura_hist = es_anio_historico()
+    if solo_lectura_hist:
+        aviso_solo_lectura("Directorio de Catequizandos")
 
-            c4, c5, c6 = st.columns(3)
-            colegio_nuevo = c4.selectbox("Colegio", COLEGIOS_PARROQUIA)
-            bautismo_nuevo = c5.selectbox("Bautismo", ESTADOS_BAUTISMO)
-            cel_joven_nuevo = c6.text_input("Celular del Joven", max_chars=15, placeholder="Ej: 987654321")
+    puede_ed = puede_escribir("directorio") and not solo_lectura_hist
+    puede_del = puede_eliminar("directorio") and not solo_lectura_hist
 
-            st.markdown("**Contactos de Apoderados (hasta 2)**")
-            a1, a2 = st.columns(2)
-            cel_ap1_nuevo = a1.text_input("Celular Apoderado 1", max_chars=15, placeholder="Ej: 912345678")
-            par_ap1_nuevo = a2.text_input("¿De quién es? (Apoderado 1)", placeholder="Ej: Mamá - María")
+    if puede_ed:
+        with st.expander("➕ Registrar Nuevo Catequizando"):
+            with st.form("form_nuevo_catequizando", clear_on_submit=True):
+                c1, c2, c3 = st.columns(3)
+                dni_nuevo = c1.text_input("DNI del Joven (8 dígitos) *", max_chars=8)
+                nombres_nuevo = c2.text_input("Nombres *")
+                apellidos_nuevo = c3.text_input("Apellidos *")
 
-            a3, a4 = st.columns(2)
-            cel_ap2_nuevo = a3.text_input("Celular Apoderado 2 (Opcional)", max_chars=15)
-            par_ap2_nuevo = a4.text_input("¿De quién es? (Apoderado 2 - Opcional)", placeholder="Ej: Papá - Juan")
+                c4, c5, c6 = st.columns(3)
+                colegio_nuevo = c4.selectbox("Colegio", COLEGIOS_PARROQUIA)
+                bautismo_nuevo = c5.selectbox("Bautismo", ESTADOS_BAUTISMO)
+                cel_joven_nuevo = c6.text_input("Celular del Joven", max_chars=15, placeholder="Ej: 987654321")
 
-            btn_guardar = st.form_submit_button("Guardar y Generar QR", type="primary")
+                st.markdown("**Contactos de Apoderados (hasta 2)**")
+                a1, a2 = st.columns(2)
+                cel_ap1_nuevo = a1.text_input("Celular Apoderado 1", max_chars=15, placeholder="Ej: 912345678")
+                par_ap1_nuevo = a2.text_input("¿De quién es? (Apoderado 1)", placeholder="Ej: Mamá - María")
 
-            if btn_guardar:
-                if not dni_nuevo.strip() or not nombres_nuevo.strip() or not apellidos_nuevo.strip():
-                    st.warning("Completa al menos DNI, Nombres y Apellidos.")
-                else:
-                    resp_crear = api_post(
-                        "/api/v1/catequizandos",
-                        json={
-                            "dni": dni_nuevo.strip(),
-                            "nombres": nombres_nuevo.strip(),
-                            "apellidos": apellidos_nuevo.strip(),
-                            "colegio": colegio_nuevo,
-                            "estado_bautismo": bautismo_nuevo,
-                            "celular_joven": cel_joven_nuevo.strip() or None,
-                            "celular_apoderado_1": cel_ap1_nuevo.strip() or None,
-                            "parentesco_apoderado_1": par_ap1_nuevo.strip() or None,
-                            "celular_apoderado_2": cel_ap2_nuevo.strip() or None,
-                            "parentesco_apoderado_2": par_ap2_nuevo.strip() or None,
-                        },
-                        timeout=15
-                    )
-                    if resp_crear.status_code in (200, 201):
-                        st.cache_data.clear()
-                        st.success(f"Registrado correctamente. Token QR: {resp_crear.json().get('qr_token', '')}")
-                        st.rerun()
+                a3, a4 = st.columns(2)
+                cel_ap2_nuevo = a3.text_input("Celular Apoderado 2 (Opcional)", max_chars=15)
+                par_ap2_nuevo = a4.text_input("¿De quién es? (Apoderado 2 - Opcional)", placeholder="Ej: Papá - Juan")
+
+                btn_guardar = st.form_submit_button("Guardar y Generar QR", type="primary")
+
+                if btn_guardar:
+                    dni_limpio = dni_nuevo.strip()
+                    if len(dni_limpio) != 8 or not dni_limpio.isdigit():
+                        st.warning("El DNI debe tener exactamente 8 dígitos numéricos.")
+                    elif not nombres_nuevo.strip() or not apellidos_nuevo.strip():
+                        st.warning("Completa nombres y apellidos.")
                     else:
-                        try:
-                            msg = resp_crear.json().get("detail", resp_crear.text)
-                        except Exception:
-                            msg = resp_crear.text
-                        st.error(f"Error ({resp_crear.status_code}): {msg}")
+                        resp_crear = api_post(
+                            "/api/v1/catequizandos",
+                            json={
+                                "dni": dni_limpio,
+                                "nombres": nombres_nuevo.strip(),
+                                "apellidos": apellidos_nuevo.strip(),
+                                "colegio": colegio_nuevo,
+                                "estado_bautismo": bautismo_nuevo,
+                                "celular_joven": cel_joven_nuevo.strip() or None,
+                                "celular_apoderado_1": cel_ap1_nuevo.strip() or None,
+                                "parentesco_apoderado_1": par_ap1_nuevo.strip() or None,
+                                "celular_apoderado_2": cel_ap2_nuevo.strip() or None,
+                                "parentesco_apoderado_2": par_ap2_nuevo.strip() or None,
+                            },
+                            timeout=15,
+                        )
+                        if resp_crear.status_code in (200, 201):
+                            st.cache_data.clear()
+                            st.success(f"Registrado correctamente. Token QR: {resp_crear.json().get('qr_token', '')}")
+                            st.rerun()
+                        else:
+                            st.error(f"Error ({resp_crear.status_code}): {extraer_error_api(resp_crear)}")
 
     lista = api_get("/api/v1/catequizandos")
     if lista is not None:
         if lista:
             df = pd.DataFrame(lista)
 
-            # Filtros rápidos (buscador + colegio + grupo + bautismo)
             @st.fragment
             def _tabla_directorio(df_base):
                 f1, f2, f3, f4 = st.columns([2, 1.2, 1.2, 1.2])
@@ -100,7 +115,7 @@ def mostrar_directorio():
                 if busqueda.strip():
                     q = busqueda.strip().lower()
                     df_filtrado = df_filtrado[
-                        df_filtrado.apply(lambda row: q in row.astype(str).str.lower().to_string(), axis=1)
+                        df_filtrado.apply(lambda row: _coincide_busqueda(row, q), axis=1)
                     ]
                 if filtro_colegio != "Todos" and "Colegio" in df_filtrado.columns:
                     df_filtrado = df_filtrado[df_filtrado["Colegio"] == filtro_colegio]
@@ -145,7 +160,7 @@ def mostrar_directorio():
                             data=generar_carnet_individual_pdf(alumno_sel),
                             file_name=f"Carnet_{alumno_sel['DNI']}_{alumno_sel['Apellidos']}.pdf",
                             mime="application/pdf",
-                            key=f"pdf_carnet_{alumno_sel['DNI']}"
+                            key=f"pdf_carnet_{alumno_sel['DNI']}",
                         )
                     with b2:
                         st.download_button(
@@ -153,7 +168,7 @@ def mostrar_directorio():
                             data=bytes_qr,
                             file_name=f"QR_{alumno_sel['DNI']}_{alumno_sel['Apellidos']}.png",
                             mime="image/png",
-                            key=f"png_qr_{alumno_sel['DNI']}"
+                            key=f"png_qr_{alumno_sel['DNI']}",
                         )
 
             st.divider()
@@ -166,7 +181,7 @@ def mostrar_directorio():
                         "Seleccionar catequizandos específicos",
                     ],
                     horizontal=True,
-                    key="modo_bloque_qr"
+                    key="modo_bloque_qr",
                 )
 
                 alumnos_a_imprimir = []
@@ -206,12 +221,11 @@ def mostrar_directorio():
                     seleccionados = st.multiselect(
                         "Elige los catequizandos (puedes escribir para buscar):",
                         list(opciones_multi.keys()),
-                        key="multi_qr_bloque"
+                        key="multi_qr_bloque",
                     )
                     alumnos_a_imprimir = [opciones_multi[s] for s in seleccionados]
                     etiqueta_archivo = "Seleccion"
 
-                # Ordenar alfabéticamente por Apellidos y Nombres
                 alumnos_a_imprimir.sort(
                     key=lambda x: (x.get("Apellidos", "").upper(), x.get("Nombres", "").upper())
                 )
@@ -229,83 +243,135 @@ def mostrar_directorio():
                             data=pdf_bloque,
                             file_name=f"Carnets_QR_{etiqueta_archivo}_{ahora_peru().strftime('%Y%m%d')}.pdf",
                             mime="application/pdf",
-                            key="btn_dl_bloque"
+                            key="btn_dl_bloque",
                         )
                 else:
                     st.info("No hay catequizandos que coincidan con los filtros seleccionados.")
 
-            st.divider()
-            with st.expander("✏️ Editar o Eliminar Catequizando"):
-                opciones_edit = {f"ID {j['ID']} - {j['Nombres']} {j['Apellidos']} (DNI: {j['DNI']})": j for j in lista}
-                cat_obj = selector_con_buscador("Catequizando a modificar", opciones_edit, "edit_cat")
+            if puede_ed or puede_del:
+                st.divider()
+                titulo_exp = "✏️ Editar o Eliminar Catequizando" if puede_del else "✏️ Editar Catequizando"
+                with st.expander(titulo_exp):
+                    opciones_edit = {
+                        f"ID {j['ID']} - {j['Nombres']} {j['Apellidos']} (DNI: {j['DNI']})": j
+                        for j in lista
+                    }
+                    cat_obj = selector_con_buscador("Catequizando a modificar", opciones_edit, "edit_cat")
 
-                if cat_obj:
-                    col_actual = cat_obj.get("Colegio", "Particulares")
-                    idx_col = COLEGIOS_PARROQUIA.index(col_actual) if col_actual in COLEGIOS_PARROQUIA else len(COLEGIOS_PARROQUIA) - 1
-
-                    baut_actual = cat_obj.get("Bautismo", "Bautizado")
-                    idx_baut = ESTADOS_BAUTISMO.index(baut_actual) if baut_actual in ESTADOS_BAUTISMO else 0
-
-                    with st.form(f"form_editar_cat_{cat_obj['ID']}"):
-                        c1, c2, c3 = st.columns(3)
-                        edit_dni = c1.text_input("DNI del Joven *", value=cat_obj["DNI"], max_chars=8)
-                        edit_nom = c2.text_input("Nombres *", value=cat_obj["Nombres"])
-                        edit_ape = c3.text_input("Apellidos *", value=cat_obj["Apellidos"])
-
-                        c4, c5, c6 = st.columns(3)
-                        edit_col = c4.selectbox("Colegio", COLEGIOS_PARROQUIA, index=idx_col)
-                        edit_baut = c5.selectbox("Bautismo", ESTADOS_BAUTISMO, index=idx_baut)
-                        edit_cel_j = c6.text_input("Celular del Joven", value=cat_obj.get("celular_joven_raw", ""), max_chars=15)
-
-                        st.markdown("**Contactos de Apoderados (hasta 2)**")
-                        ea1, ea2 = st.columns(2)
-                        edit_cel_ap1 = ea1.text_input("Celular Apoderado 1", value=cat_obj.get("celular_apoderado_1_raw", ""), max_chars=15)
-                        edit_par_ap1 = ea2.text_input("¿De quién es? (Apoderado 1)", value=cat_obj.get("parentesco_apoderado_1_raw", ""))
-
-                        ea3, ea4 = st.columns(2)
-                        edit_cel_ap2 = ea3.text_input("Celular Apoderado 2 (Opcional)", value=cat_obj.get("celular_apoderado_2_raw", ""), max_chars=15)
-                        edit_par_ap2 = ea4.text_input("¿De quién es? (Apoderado 2 - Opcional)", value=cat_obj.get("parentesco_apoderado_2_raw", ""))
-
-                        if st.form_submit_button("💾 Guardar Cambios", type="primary"):
-                            r_up = api_put(
-                                f"/api/v1/catequizandos/{cat_obj['ID']}",
-                                json={
-                                    "dni": edit_dni.strip(),
-                                    "nombres": edit_nom.strip(),
-                                    "apellidos": edit_ape.strip(),
-                                    "colegio": edit_col,
-                                    "estado_bautismo": edit_baut,
-                                    "celular_joven": edit_cel_j.strip() or None,
-                                    "celular_apoderado_1": edit_cel_ap1.strip() or None,
-                                    "parentesco_apoderado_1": edit_par_ap1.strip() or None,
-                                    "celular_apoderado_2": edit_cel_ap2.strip() or None,
-                                    "parentesco_apoderado_2": edit_par_ap2.strip() or None,
-                                },
-                                timeout=15
+                    if cat_obj:
+                        if puede_ed:
+                            col_actual = cat_obj.get("Colegio", "Particulares")
+                            idx_col = (
+                                COLEGIOS_PARROQUIA.index(col_actual)
+                                if col_actual in COLEGIOS_PARROQUIA
+                                else len(COLEGIOS_PARROQUIA) - 1
                             )
-                            if r_up.status_code == 200:
-                                st.cache_data.clear()
-                                st.success("Datos actualizados correctamente.")
-                                st.rerun()
-                            else:
-                                try:
-                                    msg = r_up.json().get("detail", r_up.text)
-                                except Exception:
-                                    msg = r_up.text
-                                st.error(f"Error al actualizar ({r_up.status_code}): {msg}")
+                            baut_actual = cat_obj.get("Bautismo", "Bautizado")
+                            idx_baut = (
+                                ESTADOS_BAUTISMO.index(baut_actual)
+                                if baut_actual in ESTADOS_BAUTISMO
+                                else 0
+                            )
 
-                    if st.button("🗑️ Eliminar este Catequizando", type="secondary", key=f"btn_del_cat_{cat_obj['ID']}"):
-                        r_del = api_delete(f"/api/v1/catequizandos/{cat_obj['ID']}", timeout=15)
-                        if r_del.status_code == 200:
-                            st.cache_data.clear()
-                            st.success("Catequizando eliminado.")
-                            st.rerun()
+                            with st.form(f"form_editar_cat_{cat_obj['ID']}"):
+                                c1, c2, c3 = st.columns(3)
+                                edit_dni = c1.text_input("DNI del Joven *", value=cat_obj["DNI"], max_chars=8)
+                                edit_nom = c2.text_input("Nombres *", value=cat_obj["Nombres"])
+                                edit_ape = c3.text_input("Apellidos *", value=cat_obj["Apellidos"])
+
+                                c4, c5, c6 = st.columns(3)
+                                edit_col = c4.selectbox("Colegio", COLEGIOS_PARROQUIA, index=idx_col)
+                                edit_baut = c5.selectbox("Bautismo", ESTADOS_BAUTISMO, index=idx_baut)
+                                edit_cel_j = c6.text_input(
+                                    "Celular del Joven",
+                                    value=cat_obj.get("celular_joven_raw", ""),
+                                    max_chars=15,
+                                )
+
+                                st.markdown("**Contactos de Apoderados (hasta 2)**")
+                                ea1, ea2 = st.columns(2)
+                                edit_cel_ap1 = ea1.text_input(
+                                    "Celular Apoderado 1",
+                                    value=cat_obj.get("celular_apoderado_1_raw", ""),
+                                    max_chars=15,
+                                )
+                                edit_par_ap1 = ea2.text_input(
+                                    "¿De quién es? (Apoderado 1)",
+                                    value=cat_obj.get("parentesco_apoderado_1_raw", ""),
+                                )
+
+                                ea3, ea4 = st.columns(2)
+                                edit_cel_ap2 = ea3.text_input(
+                                    "Celular Apoderado 2 (Opcional)",
+                                    value=cat_obj.get("celular_apoderado_2_raw", ""),
+                                    max_chars=15,
+                                )
+                                edit_par_ap2 = ea4.text_input(
+                                    "¿De quién es? (Apoderado 2 - Opcional)",
+                                    value=cat_obj.get("parentesco_apoderado_2_raw", ""),
+                                )
+
+                                if st.form_submit_button("💾 Guardar Cambios", type="primary"):
+                                    dni_limpio = edit_dni.strip()
+                                    if len(dni_limpio) != 8 or not dni_limpio.isdigit():
+                                        st.warning("El DNI debe tener exactamente 8 dígitos numéricos.")
+                                    elif not edit_nom.strip() or not edit_ape.strip():
+                                        st.warning("Completa nombres y apellidos.")
+                                    else:
+                                        r_up = api_put(
+                                            f"/api/v1/catequizandos/{cat_obj['ID']}",
+                                            json={
+                                                "dni": dni_limpio,
+                                                "nombres": edit_nom.strip(),
+                                                "apellidos": edit_ape.strip(),
+                                                "colegio": edit_col,
+                                                "estado_bautismo": edit_baut,
+                                                "celular_joven": edit_cel_j.strip() or None,
+                                                "celular_apoderado_1": edit_cel_ap1.strip() or None,
+                                                "parentesco_apoderado_1": edit_par_ap1.strip() or None,
+                                                "celular_apoderado_2": edit_cel_ap2.strip() or None,
+                                                "parentesco_apoderado_2": edit_par_ap2.strip() or None,
+                                            },
+                                            timeout=15,
+                                        )
+                                        if r_up.status_code == 200:
+                                            st.cache_data.clear()
+                                            st.success("Datos actualizados correctamente.")
+                                            st.rerun()
+                                        else:
+                                            st.error(
+                                                f"Error al actualizar ({r_up.status_code}): "
+                                                f"{extraer_error_api(r_up)}"
+                                            )
                         else:
-                            try:
-                                msg = r_del.json().get("detail", r_del.text)
-                            except Exception:
-                                msg = r_del.text
-                            st.error(f"No se pudo eliminar ({r_del.status_code}): {msg}")
+                            st.write(
+                                f"**Seleccionado:** {cat_obj['Nombres']} {cat_obj['Apellidos']} (DNI: {cat_obj['DNI']})"
+                            )
+
+                        if puede_del:
+                            st.caption(
+                                "Eliminar un catequizando también borra sus asistencias y expedientes en cascada "
+                                "(si tiene pagos, primero deben anularse)."
+                            )
+                            conf_del = st.checkbox(
+                                f"Confirmo que deseo eliminar definitivamente a **{cat_obj['Nombres']} {cat_obj['Apellidos']}**.",
+                                key=f"chk_del_cat_{cat_obj['ID']}",
+                            )
+                            if conf_del and st.button(
+                                "🗑️ Eliminar este Catequizando",
+                                type="secondary",
+                                key=f"btn_del_cat_{cat_obj['ID']}",
+                            ):
+                                r_del = api_delete(f"/api/v1/catequizandos/{cat_obj['ID']}", timeout=15)
+                                if r_del.status_code == 200:
+                                    st.cache_data.clear()
+                                    st.success("Catequizando eliminado.")
+                                    st.rerun()
+                                else:
+                                    st.error(
+                                        f"No se pudo eliminar ({r_del.status_code}): "
+                                        f"{extraer_error_api(r_del)}"
+                                    )
         else:
             st.warning("Aún no hay catequizandos registrados.")
     else:

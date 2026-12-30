@@ -130,6 +130,8 @@ class ClaveTemporal(Base):
 
     id_clave = Column(Integer, primary_key=True, index=True)
     codigo = Column(String(50), unique=True, nullable=False)
+    modulos_permitidos = Column(String(255), nullable=False, default="directorio,asistencias")
+    solo_lectura = Column(Boolean, default=True, nullable=False)
     fecha_expiracion = Column(DateTime, nullable=True)
     activa = Column(Boolean, default=True, nullable=False)
     creado_en = Column(DateTime, default=func.now())

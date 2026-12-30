@@ -6,13 +6,23 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 import models
 from database import get_db
-from routers.rt_deps import _a_hora_peru, obtener_anio_activo, obtener_usuario_actual, requerir_admin
+from routers.rt_deps import (
+    _a_hora_peru,
+    obtener_anio_activo,
+    obtener_usuario_actual,
+    requerir_modulo,
+    requerir_solo_admin,
+)
 
 router = APIRouter(dependencies=[Depends(obtener_usuario_actual)])
 
 
 @router.get("/api/v1/dashboard/resumen", tags=["Dashboard"])
-def obtener_resumen_dashboard(anio: int | None = None, db: Session = Depends(get_db)):
+def obtener_resumen_dashboard(
+    anio: int | None = None,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_modulo("resumen", "leer")),
+):
     anio_obj = anio or obtener_anio_activo(db)
 
     total_alumnos = db.query(func.count(models.Catequizando.id_cateq)).filter(
@@ -51,12 +61,16 @@ def obtener_resumen_dashboard(anio: int | None = None, db: Session = Depends(get
         },
         "estado_expedientes": {
             estado: cantidad for estado, cantidad in expedientes_por_estado
-        }
+        },
     }
 
 
 @router.get("/api/v1/dashboard/alertas", tags=["Dashboard"])
-def obtener_alertas_dashboard(anio: int | None = None, db: Session = Depends(get_db)):
+def obtener_alertas_dashboard(
+    anio: int | None = None,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_modulo("resumen", "leer")),
+):
     anio_obj = anio or obtener_anio_activo(db)
 
     jovenes = db.query(models.Catequizando).filter(
@@ -73,7 +87,7 @@ def obtener_alertas_dashboard(anio: int | None = None, db: Session = Depends(get
         db.query(
             models.Pago.id_cateq,
             models.Pago.id_concepto,
-            func.sum(models.Pago.monto)
+            func.sum(models.Pago.monto),
         )
         .filter(models.Pago.anio_ciclo == anio_obj)
         .group_by(models.Pago.id_cateq, models.Pago.id_concepto)
@@ -84,7 +98,7 @@ def obtener_alertas_dashboard(anio: int | None = None, db: Session = Depends(get
     expedientes = db.query(
         models.Expediente.id_cateq,
         models.Expediente.id_doc,
-        models.Expediente.estado
+        models.Expediente.estado,
     ).filter(
         models.Expediente.anio_ciclo == anio_obj
     ).all()
@@ -94,7 +108,7 @@ def obtener_alertas_dashboard(anio: int | None = None, db: Session = Depends(get
         db.query(
             models.Asistencia.id_cateq,
             models.Asistencia.tipo_asistencia,
-            func.count(models.Asistencia.id_asis)
+            func.count(models.Asistencia.id_asis),
         )
         .filter(models.Asistencia.anio_ciclo == anio_obj)
         .group_by(models.Asistencia.id_cateq, models.Asistencia.tipo_asistencia)
@@ -121,7 +135,7 @@ def obtener_alertas_dashboard(anio: int | None = None, db: Session = Depends(get
                     "Concepto": c.nombre_conc,
                     "Monto Base (S/)": base,
                     "Pagado (S/)": pagado,
-                    "Debe (S/)": round(base - pagado, 2)
+                    "Debe (S/)": round(base - pagado, 2),
                 })
 
         for d in docs_obligatorios:
@@ -133,7 +147,7 @@ def obtener_alertas_dashboard(anio: int | None = None, db: Session = Depends(get
                     "Colegio": j.colegio or "Sin asignar",
                     "Grupo": j.grupo or "Sin asignar",
                     "Documento": d.nombre_doc,
-                    "Estado": estado
+                    "Estado": estado,
                 })
 
         cat = mapa_asis.get((j.id_cateq, "Catequesis"), 0)
@@ -147,21 +161,21 @@ def obtener_alertas_dashboard(anio: int | None = None, db: Session = Depends(get
             "Catequesis": cat,
             "Misas": misas,
             "Actividades": acts,
-            "Total": cat + misas + acts
+            "Total": cat + misas + acts,
         })
 
     return {
         "anio": anio_obj,
         "deudores": deudores,
         "documentos_pendientes": docs_pendientes,
-        "asistencias_resumen": asistencias_resumen
+        "asistencias_resumen": asistencias_resumen,
     }
 
 
 @router.get("/api/v1/admin/backup/exportar", tags=["Seguridad y Accesos"])
 def exportar_backup_completo(
     db: Session = Depends(get_db),
-    _: models.Usuario = Depends(requerir_admin),
+    _: models.Usuario = Depends(requerir_solo_admin),
 ):
     ahora_utc = datetime.utcnow()
     return {
@@ -178,7 +192,7 @@ def exportar_backup_completo(
                 "dni": u.dni,
                 "nombres": u.nombres,
                 "password_hash": u.password_hash,
-                "estado": u.estado
+                "estado": u.estado,
             }
             for u in db.query(models.Usuario).all()
         ],
@@ -215,7 +229,7 @@ def exportar_backup_completo(
             {
                 "id_doc": d.id_doc,
                 "nombre_doc": d.nombre_doc,
-                "es_obligatorio": d.es_obligatorio
+                "es_obligatorio": d.es_obligatorio,
             }
             for d in db.query(models.DocumentoRequisito).all()
         ],
@@ -258,7 +272,7 @@ def exportar_backup_completo(
                 "anio_ciclo": e.anio_ciclo,
             }
             for e in db.query(models.Expediente).all()
-        ]
+        ],
     }
 
 
@@ -266,7 +280,7 @@ def exportar_backup_completo(
 def restaurar_backup_completo(
     datos: Dict[str, Any],
     db: Session = Depends(get_db),
-    _: models.Usuario = Depends(requerir_admin),
+    _: models.Usuario = Depends(requerir_solo_admin),
 ):
     resumen = {}
 
@@ -463,15 +477,8 @@ def listar_ciclos_disponibles(db: Session = Depends(get_db)):
 def actualizar_anio_activo(
     datos: AnioActivoUpdate,
     db: Session = Depends(get_db),
-    usuario_actual: models.Usuario = Depends(requerir_admin),
+    _: models.Usuario = Depends(requerir_solo_admin),
 ):
-    rol = (usuario_actual.rol.nombre_rol if usuario_actual.rol else "").strip().lower()
-    if rol not in {"administrador", "admin"}:
-        raise HTTPException(
-            status_code=403,
-            detail="Solo un Administrador principal puede cambiar el año operativo.",
-        )
-
     anio_actual = obtener_anio_activo(db)
     if datos.anio == anio_actual:
         return {"mensaje": f"El sistema ya opera en {datos.anio}", "anio_activo": anio_actual}
@@ -483,7 +490,6 @@ def actualizar_anio_activo(
             detail=f"Confirmación requerida. Escribe exactamente: {esperado}",
         )
 
-    # Permite volver siempre a cualquier año que ya tenga catequizandos registrados
     existe_en_db = db.query(models.Catequizando.id_cateq).filter(
         models.Catequizando.anio_ciclo == datos.anio
     ).first() is not None

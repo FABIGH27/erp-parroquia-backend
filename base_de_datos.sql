@@ -1,120 +1,185 @@
 -- ==============================================================================
--- CREACIÓN DE LA BASE DE DATOS
+-- ESQUEMA REAL EN PRODUCCIÓN (erp_parroquia - TiDB Cloud / 12 tablas, 87 columnas)
+-- Respaldo documental sincronizado con models.py y los índices compuestos por año.
 -- ==============================================================================
--- Crea la base de datos solo si no existe en el motor local o en la nube.
--- utf8mb4 garantiza el almacenamiento correcto de caracteres en español (tildes, 'ñ').
-CREATE DATABASE IF NOT EXISTS erp_parroquia CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE DATABASE IF NOT EXISTS erp_parroquia
+    CHARACTER SET utf8mb4
+    COLLATE utf8mb4_unicode_ci;
 USE erp_parroquia;
 
 -- ==============================================================================
--- 1. MÓDULO DE SEGURIDAD (Control de Acceso Basado en Roles - RBAC)
+-- 1. MÓDULO DE SEGURIDAD (RBAC, CLAVES WEB Y CONFIGURACIÓN)
 -- ==============================================================================
 
--- La tabla 'roles' define las jerarquías de autorización del sistema.
--- ENGINE=InnoDB es obligatorio en MySQL para habilitar llaves foráneas y propiedades ACID.
-CREATE TABLE roles (
+CREATE TABLE IF NOT EXISTS roles (
     id_rol INT AUTO_INCREMENT PRIMARY KEY,
-    nombre_rol VARCHAR(50) UNIQUE NOT NULL, -- UNIQUE previene la duplicidad accidental de roles.
-    nivel_acceso INT NOT NULL               -- Valor numérico usado en Python/FastAPI para jerarquizar permisos.
+    nombre_rol VARCHAR(50) UNIQUE NOT NULL,
+    nivel_acceso INT NOT NULL
 ) ENGINE=InnoDB;
 
--- La tabla 'usuarios' almacena al personal administrativo y operativo.
-CREATE TABLE usuarios (
+CREATE TABLE IF NOT EXISTS usuarios (
     id_usuario INT AUTO_INCREMENT PRIMARY KEY,
     id_rol INT NOT NULL,
-    dni CHAR(8) UNIQUE NOT NULL,            -- CHAR(8) ahorra espacio y exige longitud exacta para el documento.
+    dni VARCHAR(8) UNIQUE NOT NULL,
     nombres VARCHAR(150) NOT NULL,
-    password_hash VARCHAR(255) NOT NULL,    -- Regla de ciberseguridad: las contraseñas siempre se encriptan (Bcrypt).
-    estado BOOLEAN DEFAULT TRUE,            -- "Soft delete": Permite dar de baja usuarios sin borrar su historial operativo.
-    -- ON DELETE RESTRICT: Mecanismo de protección. Impide borrar un rol si hay usuarios vinculados a él.
+    password_hash VARCHAR(255) NOT NULL,
+    estado TINYINT(1) NULL,
     FOREIGN KEY (id_rol) REFERENCES roles(id_rol) ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
--- ==============================================================================
--- 2. MÓDULO LOGÍSTICO Y ASISTENCIA (Alta Concurrencia y Códigos QR)
--- ==============================================================================
-
--- La tabla 'catequizandos' gestiona la matrícula del programa.
-CREATE TABLE catequizandos (
-    id_cateq INT AUTO_INCREMENT PRIMARY KEY,
-    dni CHAR(8) UNIQUE NOT NULL,
-    nombres VARCHAR(100) NOT NULL,
-    apellidos VARCHAR(100) NOT NULL,
-    qr_token VARCHAR(64) UNIQUE,            -- Cadena de texto generada por el backend que se imprimirá como QR.
-    INDEX (qr_token)                        -- INDEX es vital: agiliza la búsqueda en milisegundos durante la lectura masiva.
+CREATE TABLE IF NOT EXISTS claves_temporales (
+    id_clave INT AUTO_INCREMENT PRIMARY KEY,
+    codigo VARCHAR(50) UNIQUE NOT NULL,
+    fecha_expiracion DATETIME NULL,
+    activa TINYINT(1) NOT NULL DEFAULT 1,
+    creado_en DATETIME NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
 
--- La tabla 'asistencias' registra cada petición de escaneo que llega desde la app móvil en Flutter.
-CREATE TABLE asistencias (
-    id_asis BIGINT AUTO_INCREMENT PRIMARY KEY,      -- BIGINT se usa porque 600 alumnos semanales generarán miles de filas.
+CREATE TABLE IF NOT EXISTS configuracion_sistema (
+    clave VARCHAR(50) PRIMARY KEY,
+    valor VARCHAR(100) NOT NULL
+) ENGINE=InnoDB;
+
+-- ==============================================================================
+-- 2. MÓDULO LOGÍSTICO, ASISTENCIA Y AUDITORÍA MÓVIL
+-- ==============================================================================
+
+CREATE TABLE IF NOT EXISTS catequizandos (
+    id_cateq INT AUTO_INCREMENT PRIMARY KEY,
+    dni VARCHAR(8) NOT NULL,
+    nombres VARCHAR(100) NOT NULL,
+    apellidos VARCHAR(100) NOT NULL,
+    qr_token VARCHAR(64) NULL,
+    colegio VARCHAR(60) NULL,
+    estado_bautismo VARCHAR(30) NULL DEFAULT 'Bautizado',
+    celular_joven VARCHAR(20) NULL,
+    celular_apoderado_1 VARCHAR(20) NULL,
+    parentesco_apoderado_1 VARCHAR(40) NULL,
+    celular_apoderado_2 VARCHAR(20) NULL,
+    parentesco_apoderado_2 VARCHAR(40) NULL,
+    grupo VARCHAR(20) NULL,
+    salon VARCHAR(20) NULL,
+    anio_ciclo INT NOT NULL DEFAULT 2026,
+    UNIQUE KEY uq_cateq_dni_anio (dni, anio_ciclo),
+    UNIQUE KEY uq_cateq_qr_anio (qr_token, anio_ciclo),
+    INDEX ix_catequizandos_anio_ciclo (anio_ciclo)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS asistencias (
+    id_asis INT AUTO_INCREMENT PRIMARY KEY,
     id_cateq INT NOT NULL,
-    id_usuario INT NOT NULL,                        -- Trazabilidad: ¿Qué catequista escaneó a este alumno?
-    fecha_hora TIMESTAMP DEFAULT CURRENT_TIMESTAMP, -- El servidor marca la hora exacta para evitar manipulaciones.
-    estado ENUM('Presente', 'Tardanza', 'Falta') NOT NULL,
-    -- ON DELETE CASCADE: Si se expulsa o borra a un joven del sistema, sus registros de asistencia se limpian solos.
+    id_usuario INT NOT NULL,
+    fecha_hora DATETIME NULL DEFAULT CURRENT_TIMESTAMP,
+    estado VARCHAR(20) NULL,
+    tipo_asistencia VARCHAR(50) NOT NULL DEFAULT 'Catequesis',
+    detalle_evento VARCHAR(100) NULL,
+    metodo_registro VARCHAR(20) NULL DEFAULT 'QR',
+    anio_ciclo INT NOT NULL DEFAULT 2026,
+    INDEX ix_asistencias_anio_ciclo (anio_ciclo),
     FOREIGN KEY (id_cateq) REFERENCES catequizandos(id_cateq) ON DELETE CASCADE,
-    -- ON DELETE RESTRICT: Impide borrar a un catequista si ya tomó lista (mantiene el histórico intacto).
     FOREIGN KEY (id_usuario) REFERENCES usuarios(id_usuario) ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
--- ==============================================================================
--- 3. MÓDULO DE TESORERÍA (Transacciones Financieras ACID)
--- ==============================================================================
-
--- 'conceptos_pago' actúa como un catálogo centralizado de cobros.
-CREATE TABLE conceptos_pago (
-    id_concepto INT AUTO_INCREMENT PRIMARY KEY,
-    nombre_conc VARCHAR(100) UNIQUE NOT NULL,
-    monto_base DECIMAL(10,2) NOT NULL       -- DECIMAL(10,2) es el estándar financiero; evita redondeos flotantes de MySQL.
+CREATE TABLE IF NOT EXISTS codigos_servicio (
+    id_codigo INT AUTO_INCREMENT PRIMARY KEY,
+    codigo VARCHAR(20) UNIQUE NOT NULL,
+    tipo_asistencia VARCHAR(50) NOT NULL,
+    detalle_evento VARCHAR(100) NULL,
+    hora_limite_tardanza VARCHAR(5) NULL,
+    creado_en DATETIME NULL,
+    expira_en DATETIME NOT NULL,
+    activo TINYINT(1) NULL,
+    colegio_permitido VARCHAR(60) NULL DEFAULT 'Todos',
+    anio_ciclo INT NOT NULL DEFAULT 2026,
+    INDEX ix_codigos_servicio_anio_ciclo (anio_ciclo)
 ) ENGINE=InnoDB;
 
--- 'pagos' es el libro mayor contable irrefutable.
-CREATE TABLE pagos (
+CREATE TABLE IF NOT EXISTS historial_escaneos (
+    id_hist INT AUTO_INCREMENT PRIMARY KEY,
+    id_usuario INT NULL,
+    codigo_servicio VARCHAR(30) NULL,
+    identificador VARCHAR(60) NOT NULL,
+    nombre_alumno VARCHAR(120) NULL,
+    colegio_alumno VARCHAR(60) NULL,
+    tipo_asistencia VARCHAR(40) NULL,
+    detalle_evento VARCHAR(60) NULL,
+    resultado VARCHAR(30) NOT NULL,
+    motivo VARCHAR(200) NULL,
+    metodo_registro VARCHAR(20) NULL,
+    fue_offline TINYINT(1) NULL,
+    fecha_hora DATETIME NULL,
+    anio_ciclo INT NOT NULL DEFAULT 2026,
+    INDEX ix_historial_escaneos_anio_ciclo (anio_ciclo),
+    FOREIGN KEY (id_usuario) REFERENCES usuarios(id_usuario)
+) ENGINE=InnoDB;
+
+-- ==============================================================================
+-- 3. MÓDULO DE TESORERÍA
+-- ==============================================================================
+
+CREATE TABLE IF NOT EXISTS conceptos_pago (
+    id_concepto INT AUTO_INCREMENT PRIMARY KEY,
+    nombre_conc VARCHAR(100) NOT NULL,
+    monto_base DECIMAL(10,2) NOT NULL,
+    anio_ciclo INT NOT NULL DEFAULT 2026,
+    UNIQUE KEY uq_concepto_nombre_anio (nombre_conc, anio_ciclo),
+    INDEX ix_conceptos_pago_anio_ciclo (anio_ciclo)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS pagos (
     id_pago BIGINT AUTO_INCREMENT PRIMARY KEY,
     id_cateq INT NOT NULL,
-    id_usuario INT NOT NULL,                -- Trazabilidad: ¿Qué tesorero procesó este cobro?
+    id_usuario INT NOT NULL,
     id_concepto INT NOT NULL,
     monto DECIMAL(10,2) NOT NULL,
-    metodo_pago ENUM('Efectivo', 'Yape', 'Transferencia') NOT NULL,
-    fecha_hora TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    -- REGLA DE TESORERÍA (RESTRICT): Las transacciones financieras nunca se borran en cascada.
-    -- Bloquear la eliminación asegura una auditoría transparente y previene descuadres de caja.
+    metodo_pago ENUM('Efectivo','Yape','Transferencia') NOT NULL,
+    fecha_hora TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+    codigo_boleta VARCHAR(50) NULL,
+    anio_ciclo INT NOT NULL DEFAULT 2026,
+    INDEX ix_pagos_anio_ciclo (anio_ciclo),
     FOREIGN KEY (id_cateq) REFERENCES catequizandos(id_cateq) ON DELETE RESTRICT,
     FOREIGN KEY (id_usuario) REFERENCES usuarios(id_usuario) ON DELETE RESTRICT,
     FOREIGN KEY (id_concepto) REFERENCES conceptos_pago(id_concepto) ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
 -- ==============================================================================
--- 4. MÓDULO DE SECRETARÍA (Gestión Documental)
+-- 4. MÓDULO DE SECRETARÍA
 -- ==============================================================================
 
--- 'documentos_requisito' define qué papeles se deben entregar.
-CREATE TABLE documentos_requisito (
+CREATE TABLE IF NOT EXISTS documentos_requisito (
     id_doc INT AUTO_INCREMENT PRIMARY KEY,
     nombre_doc VARCHAR(100) UNIQUE NOT NULL,
-    es_obligatorio BOOLEAN DEFAULT TRUE     -- Lógica de negocio: Indica si su falta bloquea el sacramento.
+    es_obligatorio TINYINT(1) NULL
 ) ENGINE=InnoDB;
 
--- 'expedientes' registra el estado individual de cada documento por catequizando.
-CREATE TABLE expedientes (
+CREATE TABLE IF NOT EXISTS expedientes (
     id_exp BIGINT AUTO_INCREMENT PRIMARY KEY,
     id_cateq INT NOT NULL,
     id_doc INT NOT NULL,
-    id_usuario INT NOT NULL,                -- Secretaria que validó físicamente el papel.
-    estado ENUM('Entregado', 'Pendiente', 'Observado') NOT NULL,
-    fecha_rec TIMESTAMP NULL DEFAULT NULL,  -- NULL indica que el documento aún no ha sido recepcionado.
+    id_usuario INT NOT NULL,
+    estado ENUM('Entregado','Pendiente','Observado') NOT NULL,
+    fecha_rec TIMESTAMP NULL,
+    anio_ciclo INT NOT NULL DEFAULT 2026,
+    INDEX ix_expedientes_anio_ciclo (anio_ciclo),
     FOREIGN KEY (id_cateq) REFERENCES catequizandos(id_cateq) ON DELETE CASCADE,
     FOREIGN KEY (id_doc) REFERENCES documentos_requisito(id_doc) ON DELETE RESTRICT,
     FOREIGN KEY (id_usuario) REFERENCES usuarios(id_usuario) ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
 -- ==============================================================================
--- INSERCIÓN DE DATOS INICIALES (SEEDERS)
+-- 5. DATOS INICIALES (SEEDERS ACTUALES)
 -- ==============================================================================
--- Inyección de la matriz de roles base. Esto prepara el sistema para que al
--- codificar la seguridad en FastAPI, los endpoints reconozcan estas jerarquías.
-INSERT INTO roles (nombre_rol, nivel_acceso) VALUES
-('Administrador', 1),
-('Secretario', 2),
-('Tesorero', 3),
-('Catequista', 4);
+
+INSERT IGNORE INTO roles (id_rol, nombre_rol, nivel_acceso) VALUES
+(1, 'Administrador', 1),
+(2, 'Secretario', 2),
+(3, 'Tesorero', 3),
+(4, 'Catequista', 4);
+
+-- Si deseas dar de alta Vocal o Coordinador manualmente en la BD:
+-- INSERT IGNORE INTO roles (nombre_rol, nivel_acceso) VALUES
+-- ('Coordinador', 2),
+-- ('Vocal', 4);
+
+INSERT IGNORE INTO configuracion_sistema (clave, valor) VALUES
+('anio_activo', '2026');

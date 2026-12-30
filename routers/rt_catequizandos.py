@@ -1,5 +1,5 @@
 from typing import List
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -8,26 +8,185 @@ import schemas
 from database import get_db
 from routers.rt_deps import (
     _a_hora_peru,
+    calcular_permisos_efectivos,
     obtener_anio_activo,
     obtener_usuario_actual,
-    requerir_admin,
+    requerir_modulo,
+    requerir_solo_admin,
 )
 
 router = APIRouter()
+
+MODULOS_LECTURA_PADRON = {"directorio", "visualizador", "tesoreria", "secretaria", "grupos"}
+
+
+def _requerir_lectura_padron(
+    usuario: models.Usuario = Depends(obtener_usuario_actual),
+):
+    permisos = calcular_permisos_efectivos(usuario)
+    if any("leer" in permisos.get(mod, []) for mod in MODULOS_LECTURA_PADRON):
+        return usuario
+    if getattr(usuario, "tmp_expirada", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tu clave temporal expiró o fue revocada. Solicita una nueva o vuelve a iniciar sesión.",
+        )
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="No tienes permiso para consultar el padrón de catequizandos.",
+    )
+
+
+def _construir_ficha_completa(alumno: models.Catequizando, db: Session) -> dict:
+    id_cateq = alumno.id_cateq
+
+    asistencias_db = (
+        db.query(
+            models.Asistencia.tipo_asistencia,
+            models.Asistencia.detalle_evento,
+            models.Asistencia.estado,
+            models.Asistencia.metodo_registro,
+            models.Asistencia.fecha_hora,
+            models.Usuario.nombres.label("registrado_por"),
+        )
+        .outerjoin(models.Usuario, models.Asistencia.id_usuario == models.Usuario.id_usuario)
+        .filter(models.Asistencia.id_cateq == id_cateq)
+        .order_by(models.Asistencia.fecha_hora.asc())
+        .all()
+    )
+
+    asistencias_lista = [
+        {
+            "tipo": a.tipo_asistencia,
+            "detalle": a.detalle_evento or "-",
+            "estado": a.estado or "Presente",
+            "metodo": a.metodo_registro or "QR",
+            "fecha_hora": _a_hora_peru(a.fecha_hora),
+            "registrado_por": a.registrado_por or "Sistema",
+        }
+        for a in asistencias_db
+    ]
+
+    conceptos = db.query(models.ConceptoPago).filter(
+        models.ConceptoPago.anio_ciclo == alumno.anio_ciclo
+    ).all()
+    pagos_db = (
+        db.query(
+            models.Pago.id_pago,
+            models.Pago.id_concepto,
+            models.ConceptoPago.nombre_conc,
+            models.Pago.codigo_boleta,
+            models.Pago.monto,
+            models.Pago.metodo_pago,
+            models.Pago.fecha_hora,
+            models.Usuario.nombres.label("registrado_por"),
+        )
+        .join(models.ConceptoPago, models.Pago.id_concepto == models.ConceptoPago.id_concepto)
+        .outerjoin(models.Usuario, models.Pago.id_usuario == models.Usuario.id_usuario)
+        .filter(models.Pago.id_cateq == id_cateq)
+        .order_by(models.Pago.fecha_hora.desc())
+        .all()
+    )
+
+    pagos_por_concepto = {}
+    for p in pagos_db:
+        pagos_por_concepto[p.id_concepto] = pagos_por_concepto.get(p.id_concepto, 0.0) + float(p.monto)
+
+    resumen_pagos = []
+    for c in conceptos:
+        base = float(c.monto_base)
+        pagado = pagos_por_concepto.get(c.id_concepto, 0.0)
+        debe = max(0.0, round(base - pagado, 2))
+        estado_p = "Pagado" if debe == 0 else ("Parcial" if pagado > 0 else "Pendiente")
+        resumen_pagos.append({
+            "Concepto": c.nombre_conc,
+            "Monto Base (S/)": base,
+            "Pagado (S/)": pagado,
+            "Debe (S/)": debe,
+            "Estado": estado_p,
+        })
+
+    historial_pagos = [
+        {
+            "ID": p.id_pago,
+            "Concepto": p.nombre_conc,
+            "Boleta": p.codigo_boleta or "-",
+            "Monto (S/)": float(p.monto),
+            "Método": p.metodo_pago,
+            "Fecha y Hora": _a_hora_peru(p.fecha_hora),
+            "Registrado por": p.registrado_por or "Sistema",
+        }
+        for p in pagos_db
+    ]
+
+    docs_catalogo = db.query(models.DocumentoRequisito).all()
+    exp_db = (
+        db.query(
+            models.Expediente.id_doc,
+            models.Expediente.estado,
+            models.Expediente.fecha_rec,
+            models.Usuario.nombres.label("registrado_por"),
+        )
+        .outerjoin(models.Usuario, models.Expediente.id_usuario == models.Usuario.id_usuario)
+        .filter(models.Expediente.id_cateq == id_cateq)
+        .all()
+    )
+    mapa_exp = {e.id_doc: e for e in exp_db}
+
+    documentos_lista = []
+    for d in docs_catalogo:
+        reg = mapa_exp.get(d.id_doc)
+        documentos_lista.append({
+            "Documento": d.nombre_doc,
+            "Obligatorio": "Sí" if d.es_obligatorio else "No",
+            "Estado": reg.estado if reg else "Sin entregar",
+            "Fecha Recepción": _a_hora_peru(reg.fecha_rec) if (reg and reg.fecha_rec) else "-",
+            "Registrado por": (reg.registrado_por or "Sistema") if reg else "-",
+        })
+
+    return {
+        "datos": {
+            "ID": alumno.id_cateq,
+            "DNI": alumno.dni,
+            "Nombres": alumno.nombres,
+            "Apellidos": alumno.apellidos,
+            "QR Token": alumno.qr_token,
+            "Colegio": alumno.colegio or "Sin asignar",
+            "Grupo": alumno.grupo or "Sin asignar",
+            "Salón": alumno.salon or "Sin asignar",
+            "Bautismo": alumno.estado_bautismo or "Bautizado",
+            "Celular Joven": alumno.celular_joven or "-",
+            "Apoderado 1": f"{alumno.celular_apoderado_1} ({alumno.parentesco_apoderado_1 or 'Apoderado'})" if alumno.celular_apoderado_1 else "-",
+            "Apoderado 2": f"{alumno.celular_apoderado_2} ({alumno.parentesco_apoderado_2 or 'Apoderado'})" if alumno.celular_apoderado_2 else "-",
+        },
+        "asistencias": asistencias_lista,
+        "pagos": {
+            "resumen": resumen_pagos,
+            "historial": historial_pagos,
+        },
+        "documentos": documentos_lista,
+    }
 
 
 @router.post("/api/v1/catequizandos", tags=["Gestión de Catequizandos"])
 def crear_catequizando(
     datos: schemas.CatequizandoCreate,
     db: Session = Depends(get_db),
-    _: models.Usuario = Depends(obtener_usuario_actual),
+    _: models.Usuario = Depends(requerir_modulo("directorio", "escribir")),
 ):
-    anio_actual = obtener_anio_activo(db)
-    dni_limpio = datos.dni.strip()
+    dni_limpio = (datos.dni or "").strip()
+    nombres_limpio = (datos.nombres or "").strip()
+    apellidos_limpio = (datos.apellidos or "").strip()
 
+    if len(dni_limpio) != 8 or not dni_limpio.isdigit():
+        raise HTTPException(status_code=400, detail="El DNI debe tener exactamente 8 dígitos numéricos.")
+    if not nombres_limpio or not apellidos_limpio:
+        raise HTTPException(status_code=400, detail="Completa los nombres y apellidos del catequizando.")
+
+    anio_actual = obtener_anio_activo(db)
     existe = db.query(models.Catequizando).filter(
         models.Catequizando.dni == dni_limpio,
-        models.Catequizando.anio_ciclo == anio_actual
+        models.Catequizando.anio_ciclo == anio_actual,
     ).first()
     if existe:
         raise HTTPException(status_code=400, detail="Ya existe un catequizando con ese DNI en este año.")
@@ -35,8 +194,8 @@ def crear_catequizando(
     qr_generado = f"CAT-{dni_limpio}"
     nuevo = models.Catequizando(
         dni=dni_limpio,
-        nombres=datos.nombres.strip(),
-        apellidos=datos.apellidos.strip(),
+        nombres=nombres_limpio,
+        apellidos=apellidos_limpio,
         qr_token=qr_generado,
         colegio=datos.colegio,
         estado_bautismo=datos.estado_bautismo or "Bautizado",
@@ -54,7 +213,7 @@ def crear_catequizando(
     return {
         "mensaje": "Catequizando registrado exitosamente",
         "id": nuevo.id_cateq,
-        "qr_token": nuevo.qr_token
+        "qr_token": nuevo.qr_token,
     }
 
 
@@ -62,7 +221,7 @@ def crear_catequizando(
 def listar_catequizandos(
     anio: int | None = None,
     db: Session = Depends(get_db),
-    _: models.Usuario = Depends(obtener_usuario_actual),
+    _: models.Usuario = Depends(_requerir_lectura_padron),
 ):
     anio_obj = anio or obtener_anio_activo(db)
 
@@ -74,7 +233,7 @@ def listar_catequizandos(
         db.query(
             models.Asistencia.id_cateq,
             models.Asistencia.tipo_asistencia,
-            func.count(models.Asistencia.id_asis)
+            func.count(models.Asistencia.id_asis),
         )
         .filter(models.Asistencia.anio_ciclo == anio_obj)
         .group_by(models.Asistencia.id_cateq, models.Asistencia.tipo_asistencia)
@@ -118,24 +277,42 @@ def editar_catequizando(
     id_cateq: int,
     datos: schemas.CatequizandoUpdate,
     db: Session = Depends(get_db),
-    _: models.Usuario = Depends(obtener_usuario_actual),
+    _: models.Usuario = Depends(requerir_modulo("directorio", "escribir")),
 ):
     alumno = db.query(models.Catequizando).filter(models.Catequizando.id_cateq == id_cateq).first()
     if not alumno:
         raise HTTPException(status_code=404, detail="Catequizando no encontrado.")
 
-    dni_limpio = datos.dni.strip()
+    anio_actual = obtener_anio_activo(db)
+    if alumno.anio_ciclo != anio_actual:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Este catequizando pertenece a la promoción {alumno.anio_ciclo} (histórica). "
+                f"Cambia el Año Operativo a {alumno.anio_ciclo} si necesitas editarlo."
+            ),
+        )
+
+    dni_limpio = (datos.dni or "").strip()
+    nombres_limpio = (datos.nombres or "").strip()
+    apellidos_limpio = (datos.apellidos or "").strip()
+
+    if len(dni_limpio) != 8 or not dni_limpio.isdigit():
+        raise HTTPException(status_code=400, detail="El DNI debe tener exactamente 8 dígitos numéricos.")
+    if not nombres_limpio or not apellidos_limpio:
+        raise HTTPException(status_code=400, detail="Completa los nombres y apellidos del catequizando.")
+
     duplicado = db.query(models.Catequizando).filter(
         models.Catequizando.dni == dni_limpio,
         models.Catequizando.anio_ciclo == alumno.anio_ciclo,
-        models.Catequizando.id_cateq != id_cateq
+        models.Catequizando.id_cateq != id_cateq,
     ).first()
     if duplicado:
         raise HTTPException(status_code=400, detail="Ese DNI ya pertenece a otro catequizando en este año.")
 
     alumno.dni = dni_limpio
-    alumno.nombres = datos.nombres.strip()
-    alumno.apellidos = datos.apellidos.strip()
+    alumno.nombres = nombres_limpio
+    alumno.apellidos = apellidos_limpio
     alumno.qr_token = f"CAT-{dni_limpio}"
     alumno.colegio = datos.colegio
     alumno.estado_bautismo = datos.estado_bautismo or "Bautizado"
@@ -154,11 +331,22 @@ def editar_catequizando(
 def eliminar_catequizando(
     id_cateq: int,
     db: Session = Depends(get_db),
-    _: models.Usuario = Depends(obtener_usuario_actual),
+    _: models.Usuario = Depends(requerir_modulo("directorio", "eliminar")),
 ):
     alumno = db.query(models.Catequizando).filter(models.Catequizando.id_cateq == id_cateq).first()
     if not alumno:
         raise HTTPException(status_code=404, detail="Catequizando no encontrado.")
+
+    anio_actual = obtener_anio_activo(db)
+    if alumno.anio_ciclo != anio_actual:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Este catequizando pertenece a la promoción {alumno.anio_ciclo} (histórica). "
+                f"Cambia el Año Operativo a {alumno.anio_ciclo} si necesitas eliminarlo."
+            ),
+        )
+
     try:
         db.delete(alumno)
         db.commit()
@@ -166,7 +354,7 @@ def eliminar_catequizando(
         db.rollback()
         raise HTTPException(
             status_code=400,
-            detail="No se puede eliminar porque tiene pagos registrados. Anula sus pagos primero."
+            detail="No se puede eliminar porque tiene pagos registrados. Anula sus pagos primero.",
         )
     return {"mensaje": "Catequizando eliminado correctamente."}
 
@@ -175,186 +363,85 @@ def eliminar_catequizando(
 def obtener_ficha_completa(
     id_cateq: int,
     db: Session = Depends(get_db),
-    _: models.Usuario = Depends(obtener_usuario_actual),
+    _: models.Usuario = Depends(requerir_modulo("visualizador", "leer")),
 ):
     alumno = db.query(models.Catequizando).filter(models.Catequizando.id_cateq == id_cateq).first()
     if not alumno:
         raise HTTPException(status_code=404, detail="Catequizando no encontrado.")
-
-    asistencias_db = (
-        db.query(
-            models.Asistencia.tipo_asistencia,
-            models.Asistencia.detalle_evento,
-            models.Asistencia.estado,
-            models.Asistencia.metodo_registro,
-            models.Asistencia.fecha_hora,
-            models.Usuario.nombres.label("registrado_por")
-        )
-        .outerjoin(models.Usuario, models.Asistencia.id_usuario == models.Usuario.id_usuario)
-        .filter(models.Asistencia.id_cateq == id_cateq)
-        .order_by(models.Asistencia.fecha_hora.asc())
-        .all()
-    )
-
-    asistencias_lista = [
-        {
-            "tipo": a.tipo_asistencia,
-            "detalle": a.detalle_evento or "-",
-            "estado": a.estado or "Presente",
-            "metodo": a.metodo_registro or "QR",
-            "fecha_hora": _a_hora_peru(a.fecha_hora),
-            "registrado_por": a.registrado_por or "Sistema"
-        }
-        for a in asistencias_db
-    ]
-
-    conceptos = db.query(models.ConceptoPago).filter(
-        models.ConceptoPago.anio_ciclo == alumno.anio_ciclo
-    ).all()
-    pagos_db = (
-        db.query(
-            models.Pago.id_pago,
-            models.Pago.id_concepto,
-            models.ConceptoPago.nombre_conc,
-            models.Pago.codigo_boleta,
-            models.Pago.monto,
-            models.Pago.metodo_pago,
-            models.Pago.fecha_hora,
-            models.Usuario.nombres.label("registrado_por")
-        )
-        .join(models.ConceptoPago, models.Pago.id_concepto == models.ConceptoPago.id_concepto)
-        .outerjoin(models.Usuario, models.Pago.id_usuario == models.Usuario.id_usuario)
-        .filter(models.Pago.id_cateq == id_cateq)
-        .order_by(models.Pago.fecha_hora.desc())
-        .all()
-    )
-
-    pagos_por_concepto = {}
-    for p in pagos_db:
-        pagos_por_concepto[p.id_concepto] = pagos_por_concepto.get(p.id_concepto, 0.0) + float(p.monto)
-
-    resumen_pagos = []
-    for c in conceptos:
-        base = float(c.monto_base)
-        pagado = pagos_por_concepto.get(c.id_concepto, 0.0)
-        debe = max(0.0, round(base - pagado, 2))
-        estado_p = "Pagado" if debe == 0 else ("Parcial" if pagado > 0 else "Pendiente")
-        resumen_pagos.append({
-            "Concepto": c.nombre_conc,
-            "Monto Base (S/)": base,
-            "Pagado (S/)": pagado,
-            "Debe (S/)": debe,
-            "Estado": estado_p
-        })
-
-    historial_pagos = [
-        {
-            "ID": p.id_pago,
-            "Concepto": p.nombre_conc,
-            "Boleta": p.codigo_boleta or "-",
-            "Monto (S/)": float(p.monto),
-            "Método": p.metodo_pago,
-            "Fecha y Hora": _a_hora_peru(p.fecha_hora),
-            "Registrado por": p.registrado_por or "Sistema"
-        }
-        for p in pagos_db
-    ]
-
-    docs_catalogo = db.query(models.DocumentoRequisito).all()
-    exp_db = (
-        db.query(
-            models.Expediente.id_doc,
-            models.Expediente.estado,
-            models.Expediente.fecha_rec,
-            models.Usuario.nombres.label("registrado_por")
-        )
-        .outerjoin(models.Usuario, models.Expediente.id_usuario == models.Usuario.id_usuario)
-        .filter(models.Expediente.id_cateq == id_cateq)
-        .all()
-    )
-    mapa_exp = {e.id_doc: e for e in exp_db}
-
-    documentos_lista = []
-    for d in docs_catalogo:
-        reg = mapa_exp.get(d.id_doc)
-        documentos_lista.append({
-            "Documento": d.nombre_doc,
-            "Obligatorio": "Sí" if d.es_obligatorio else "No",
-            "Estado": reg.estado if reg else "Sin entregar",
-            "Fecha Recepción": reg.fecha_rec.strftime("%d/%m/%Y %H:%M") if (reg and reg.fecha_rec) else "-",
-            "Registrado por": (reg.registrado_por or "Sistema") if reg else "-"
-        })
-
-    return {
-        "datos": {
-            "ID": alumno.id_cateq,
-            "DNI": alumno.dni,
-            "Nombres": alumno.nombres,
-            "Apellidos": alumno.apellidos,
-            "QR Token": alumno.qr_token,
-            "Colegio": alumno.colegio or "Sin asignar",
-            "Grupo": alumno.grupo or "Sin asignar",
-            "Salón": alumno.salon or "Sin asignar",
-            "Bautismo": alumno.estado_bautismo or "Bautizado",
-            "Celular Joven": alumno.celular_joven or "-",
-            "Apoderado 1": f"{alumno.celular_apoderado_1} ({alumno.parentesco_apoderado_1 or 'Apoderado'})" if alumno.celular_apoderado_1 else "-",
-            "Apoderado 2": f"{alumno.celular_apoderado_2} ({alumno.parentesco_apoderado_2 or 'Apoderado'})" if alumno.celular_apoderado_2 else "-",
-        },
-        "asistencias": asistencias_lista,
-        "pagos": {
-            "resumen": resumen_pagos,
-            "historial": historial_pagos
-        },
-        "documentos": documentos_lista
-    }
+    return _construir_ficha_completa(alumno, db)
 
 
 @router.put("/api/v1/admin/catequizandos/asignar-masivo", tags=["Gestión de Catequizandos"])
 def asignar_grupos_y_salones_masivo(
     items: List[schemas.AsignacionMasivaItem],
     db: Session = Depends(get_db),
-    _: models.Usuario = Depends(requerir_admin),
+    _: models.Usuario = Depends(requerir_modulo("grupos", "escribir")),
 ):
+    anio_actual = obtener_anio_activo(db)
     actualizados = 0
+    omitidos_historicos = 0
     for item in items:
         alumno = db.query(models.Catequizando).filter(
             models.Catequizando.id_cateq == item.id_cateq
         ).first()
-        if alumno:
-            if item.grupo is not None:
-                alumno.grupo = item.grupo if item.grupo != "Sin asignar" else None
-            if item.salon is not None:
-                alumno.salon = item.salon if item.salon != "Sin asignar" else None
-            actualizados += 1
+        if not alumno:
+            continue
+        if alumno.anio_ciclo != anio_actual:
+            omitidos_historicos += 1
+            continue
+        if item.grupo is not None:
+            alumno.grupo = item.grupo if item.grupo != "Sin asignar" else None
+        if item.salon is not None:
+            alumno.salon = item.salon if item.salon != "Sin asignar" else None
+        actualizados += 1
     db.commit()
-    return {"mensaje": f"Se actualizaron {actualizados} catequizandos correctamente.", "actualizados": actualizados}
+    sufijo = (
+        f" ({omitidos_historicos} omitidos por pertenecer a años históricos.)"
+        if omitidos_historicos
+        else ""
+    )
+    return {
+        "mensaje": f"Se actualizaron {actualizados} catequizandos correctamente.{sufijo}",
+        "actualizados": actualizados,
+        "omitidos_historicos": omitidos_historicos,
+    }
 
 
 @router.post("/api/v1/admin/importar/catequizandos", tags=["Gestión de Catequizandos"])
 def importar_catequizandos_masivo(
     lista: List[schemas.CatequizandoCreate],
     db: Session = Depends(get_db),
-    _: models.Usuario = Depends(requerir_admin),
+    _: models.Usuario = Depends(requerir_solo_admin),
 ):
     anio_actual = obtener_anio_activo(db)
     creados = 0
     omitidos = 0
+    dnis_lote: set[str] = set()
+
     for item in lista:
-        dni_limpio = item.dni.strip()
-        if len(dni_limpio) != 8:
+        dni_limpio = (item.dni or "").strip()
+        nombres_limpio = (item.nombres or "").strip()
+        apellidos_limpio = (item.apellidos or "").strip()
+
+        if len(dni_limpio) != 8 or not dni_limpio.isdigit() or not nombres_limpio or not apellidos_limpio:
             omitidos += 1
             continue
+        if dni_limpio in dnis_lote:
+            omitidos += 1
+            continue
+
         existe = db.query(models.Catequizando).filter(
             models.Catequizando.dni == dni_limpio,
-            models.Catequizando.anio_ciclo == anio_actual
+            models.Catequizando.anio_ciclo == anio_actual,
         ).first()
         if existe:
             omitidos += 1
             continue
+
         nuevo = models.Catequizando(
             dni=dni_limpio,
-            nombres=item.nombres.strip(),
-            apellidos=item.apellidos.strip(),
+            nombres=nombres_limpio,
+            apellidos=apellidos_limpio,
             qr_token=f"CAT-{dni_limpio}",
             colegio=(item.colegio or "").strip() or None,
             estado_bautismo=(item.estado_bautismo or "").strip() or "Bautizado",
@@ -368,31 +455,46 @@ def importar_catequizandos_masivo(
             anio_ciclo=anio_actual,
         )
         db.add(nuevo)
+        dnis_lote.add(dni_limpio)
         creados += 1
+
     db.commit()
     return {"mensaje": "Importación finalizada", "creados": creados, "omitidos": omitidos}
 
 
 @router.get("/api/v1/portal/consulta/{dni}", tags=["Portal del Catequizando"])
-def consultar_ficha_por_dni(dni: str, db: Session = Depends(get_db)):
+def consultar_ficha_por_dni(
+    dni: str,
+    anio: int | None = None,
+    db: Session = Depends(get_db),
+):
     dni_limpio = dni.strip()
     if len(dni_limpio) != 8 or not dni_limpio.isdigit():
         raise HTTPException(status_code=400, detail="Ingresa un DNI válido de 8 dígitos.")
 
-    anio_actual = obtener_anio_activo(db)
+    anio_obj = anio or obtener_anio_activo(db)
     alumno = db.query(models.Catequizando).filter(
         models.Catequizando.dni == dni_limpio,
-        models.Catequizando.anio_ciclo == anio_actual
+        models.Catequizando.anio_ciclo == anio_obj,
     ).first()
+
+    # Si no aparece en la promoción activa (ej. cambio reciente a 2027), muestra su promoción más reciente
+    if not alumno and anio is None:
+        alumno = (
+            db.query(models.Catequizando)
+            .filter(models.Catequizando.dni == dni_limpio)
+            .order_by(models.Catequizando.anio_ciclo.desc())
+            .first()
+        )
 
     if not alumno:
         raise HTTPException(
             status_code=404,
-            detail=f"No encontramos un catequizando con ese DNI en la promoción {anio_actual}."
+            detail=f"No encontramos un catequizando con ese DNI en la promoción {anio_obj}.",
         )
 
-    ficha = obtener_ficha_completa(alumno.id_cateq, db)
+    ficha = _construir_ficha_completa(alumno, db)
     for campo_privado in ("Celular Joven", "Apoderado 1", "Apoderado 2"):
         ficha["datos"].pop(campo_privado, None)
-    ficha["anio_ciclo"] = anio_actual
+    ficha["anio_ciclo"] = alumno.anio_ciclo
     return ficha

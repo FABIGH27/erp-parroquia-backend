@@ -20,19 +20,105 @@ from views.vista_admin import (
 
 aplicar_estilo_franciscano()
 
+MODULOS_ORDEN = [
+    ("resumen", "📊 Resumen General", mostrar_resumen),
+    ("visualizador", "🔎 Visualizador General", mostrar_visualizador),
+    ("directorio", "👥 Directorio de Catequizandos", mostrar_directorio),
+    ("asistencias", "📋 Control de Asistencias", mostrar_asistencias),
+    ("tesoreria", "💰 Tesorería", mostrar_tesoreria),
+    ("secretaria", "📁 Secretaría", mostrar_secretaria),
+    ("grupos", "🏫 Grupos y Salones", mostrar_grupos),
+    ("accesos", "🔐 Accesos Temporales", mostrar_accesos_temporales),
+    ("usuarios", "👤 Gestión de Usuarios", mostrar_gestion_usuarios),
+    ("respaldos", "💾 Respaldo y Restauración", mostrar_respaldo),
+]
+
+ALIAS_ROLES = {
+    "admin": "administrador",
+    "administrador": "administrador",
+    "coordinador": "coordinador",
+    "coordinadora": "coordinador",
+    "secretario": "secretario",
+    "secretaria": "secretario",
+    "tesorero": "tesorero",
+    "tesorera": "tesorero",
+    "catequista": "catequista",
+    "vocal": "vocal",
+}
+
+# Respaldo alineado con rt_deps.PERMISOS_MATRIZ (si aún no está desplegado el login nuevo)
+PERMISOS_FALLBACK = {
+    "administrador": {slug: ["leer", "escribir", "eliminar"] for slug, _, _ in MODULOS_ORDEN},
+    "coordinador": {
+        "resumen": ["leer"],
+        "visualizador": ["leer"],
+        "directorio": ["leer", "escribir"],
+        "asistencias": ["leer", "escribir"],
+        "tesoreria": ["leer"],
+        "secretaria": ["leer"],
+        "grupos": ["leer", "escribir"],
+        "accesos": ["leer", "escribir"],
+        "usuarios": ["leer", "escribir"],
+    },
+    "secretario": {
+        "resumen": ["leer"],
+        "visualizador": ["leer"],
+        "directorio": ["leer", "escribir"],
+        "asistencias": ["leer"],
+        "secretaria": ["leer", "escribir"],
+    },
+    "tesorero": {
+        "resumen": ["leer"],
+        "visualizador": ["leer"],
+        "tesoreria": ["leer", "escribir"],
+    },
+    "catequista": {
+        "resumen": ["leer"],
+        "visualizador": ["leer"],
+        "directorio": ["leer"],
+        "asistencias": ["leer"],
+        "grupos": ["leer"],
+    },
+    "vocal": {
+        "asistencias": ["leer"],
+    },
+}
+
 
 def _auth_headers() -> dict:
     token = st.session_state.get("access_token", "")
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
-# Estado de sesión global
+def _extraer_error_resp(resp, fallback: str) -> str:
+    try:
+        return resp.json().get("detail", fallback)
+    except Exception:
+        return resp.text or fallback
+
+
+def _limpiar_sesion():
+    for clave in [
+        "admin_logueado", "admin_info", "admin_rol", "rol_clave", "nivel_acceso",
+        "admin_id", "access_token", "base_access_token", "permisos", "base_permisos",
+        "tmp_info", "acceso_temporal", "anio_seleccionado", "anio_activo", "modulo_actual",
+    ]:
+        st.session_state.pop(clave, None)
+
+
+# Estado de sesión inicial
 if "admin_logueado" not in st.session_state:
     st.session_state["admin_logueado"] = False
     st.session_state["admin_info"] = ""
     st.session_state["admin_rol"] = ""
-    st.session_state["admin_id"] = 1
+    st.session_state["rol_clave"] = ""
+    st.session_state["nivel_acceso"] = 99
+    st.session_state["admin_id"] = None
     st.session_state["access_token"] = ""
+    st.session_state["base_access_token"] = ""
+    st.session_state["permisos"] = {}
+    st.session_state["base_permisos"] = {}
+    st.session_state["tmp_info"] = None
 
 if "acceso_temporal" not in st.session_state:
     st.session_state["acceso_temporal"] = False
@@ -53,7 +139,7 @@ if not st.session_state["admin_logueado"]:
             )
         st.markdown(
             "<h3 style='text-align:center; color:#2E2018; margin-bottom:2px;'>🔒 Inicio de Sesión Administrativo</h3>"
-            "<p style='text-align:center; color:#7A5C48; font-size:0.9rem;'>Ingresa con tu cuenta de Coordinador, Secretario, Tesorero, Vocal o Catequista.</p>",
+            "<p style='text-align:center; color:#7A5C48; font-size:0.9rem;'>Ingresa con tu cuenta de Administrador, Coordinador, Secretario, Tesorero, Catequista o Vocal.</p>",
             unsafe_allow_html=True,
         )
 
@@ -66,21 +152,32 @@ if not st.session_state["admin_logueado"]:
                 try:
                     resp = requests.post(
                         f"{API_URL}/api/v1/admin/login",
-                        json={"dni": dni_input, "password": pass_input},
-                        timeout=15
+                        json={"dni": dni_input.strip(), "password": pass_input},
+                        timeout=15,
                     )
                     if resp.status_code == 200:
                         data = resp.json()
+                        rol_raw = data.get("rol", "")
+                        rol_clave = data.get("rol_clave") or ALIAS_ROLES.get(rol_raw.strip().lower(), rol_raw.strip().lower())
+                        permisos = data.get("permisos") or PERMISOS_FALLBACK.get(rol_clave, {"resumen": ["leer"]})
+                        token = data.get("access_token", "")
+
                         st.session_state["admin_logueado"] = True
-                        st.session_state["admin_info"] = f"{data['usuario']} ({data['rol']})"
-                        st.session_state["admin_rol"] = data["rol"]
-                        st.session_state["admin_id"] = data.get("id_usuario", 1)
-                        st.session_state["access_token"] = data.get("access_token", "")
+                        st.session_state["admin_info"] = f"{data['usuario']} ({rol_raw})"
+                        st.session_state["admin_rol"] = rol_raw
+                        st.session_state["rol_clave"] = rol_clave
+                        st.session_state["nivel_acceso"] = data.get("nivel_acceso", 99)
+                        st.session_state["admin_id"] = data.get("id_usuario")
+                        st.session_state["access_token"] = token
+                        st.session_state["base_access_token"] = token
+                        st.session_state["permisos"] = permisos
+                        st.session_state["base_permisos"] = permisos
+                        st.session_state["tmp_info"] = None
                         st.session_state["acceso_temporal"] = False
                         st.cache_data.clear()
                         st.rerun()
                     else:
-                        st.error(resp.json().get("detail", "Credenciales inválidas."))
+                        st.error(_extraer_error_resp(resp, "Credenciales inválidas."))
                 except Exception as e:
                     st.error(f"Error de conexión con la API: {e}")
 
@@ -113,8 +210,11 @@ st.sidebar.markdown(
     unsafe_allow_html=True,
 )
 
-rol_actual = st.session_state.get("admin_rol", "").strip().lower()
-es_admin = rol_actual in ["administrador", "admin", "coordinador"]
+rol_clave = st.session_state.get("rol_clave") or ALIAS_ROLES.get(
+    st.session_state.get("admin_rol", "").strip().lower(), ""
+)
+es_super_admin = rol_clave == "administrador"
+permisos_actuales = st.session_state.get("permisos") or PERMISOS_FALLBACK.get(rol_clave, {"resumen": ["leer"]})
 
 # =========================================================
 # SELECTOR MULTI-AÑO (PROMOCIÓN)
@@ -148,7 +248,7 @@ if anio_elegido != anio_activo_srv:
         f"👁️ Consultando historial {anio_elegido}. Los nuevos registros se guardan en {anio_activo_srv}."
     )
 
-if rol_actual in ["administrador", "admin"]:
+if es_super_admin:
     with st.sidebar.expander("⚙️ Cambiar Año Operativo"):
         st.caption(
             "Define el año en el que operarán el Dashboard, la APK móvil y el Portal. "
@@ -168,7 +268,7 @@ if rol_actual in ["administrador", "admin"]:
             frase_esperada = f"CAMBIAR-{int(nuevo_anio)}"
             st.warning(
                 f"Al cambiar de **{anio_activo_srv}** a **{int(nuevo_anio)}**, "
-                "la APK y el Portal pasarán a consultar ese año y se revocarán los códigos SRV activos del año anterior."
+                "el Dashboard y los nuevos códigos APK operarán en ese año."
             )
             texto_conf = st.text_input(
                 f"Escribe {frase_esperada} para confirmar:",
@@ -194,17 +294,15 @@ if rol_actual in ["administrador", "admin"]:
                         res = r_anio.json()
                         st.session_state["anio_seleccionado"] = int(nuevo_anio)
                         st.cache_data.clear()
-                        st.success(
-                            f"Año operativo cambiado a {int(nuevo_anio)} "
-                            f"(códigos APK revocados: {res.get('codigos_apk_revocados', 0)})."
+                        detalle_apk = (
+                            f" (códigos APK revocados: {res['codigos_apk_revocados']})"
+                            if "codigos_apk_revocados" in res
+                            else f" (códigos APK activos de otro año: {res.get('codigos_apk_activos_otro_anio', 0)})"
                         )
+                        st.success(f"Año operativo cambiado a {int(nuevo_anio)}{detalle_apk}.")
                         st.rerun()
                     else:
-                        try:
-                            msg = r_anio.json().get("detail", r_anio.text)
-                        except Exception:
-                            msg = r_anio.text
-                        st.error(msg)
+                        st.error(_extraer_error_resp(r_anio, "No se pudo cambiar el año."))
                 except Exception as e:
                     st.error(f"Error de conexión: {e}")
         else:
@@ -212,38 +310,38 @@ if rol_actual in ["administrador", "admin"]:
 
 st.sidebar.divider()
 
-TODOS_LOS_MODULOS = [
-    "📊 Resumen General",
-    "🔎 Visualizador General",
-    "👥 Directorio de Catequizandos",
-    "📋 Control de Asistencias",
-    "💰 Tesorería",
-    "📁 Secretaría",
+# Navegación dinámica según permisos efectivos (rol base + clave TMP-* si está activa)
+opciones_disponibles = [
+    (slug, etiqueta, fn)
+    for slug, etiqueta, fn in MODULOS_ORDEN
+    if "leer" in permisos_actuales.get(slug, [])
 ]
+if not opciones_disponibles:
+    opciones_disponibles = [("asistencias", "📋 Control de Asistencias", mostrar_asistencias)]
 
-PERMISOS_POR_ROL = {
-    "administrador": TODOS_LOS_MODULOS + ["🏫 Grupos y Salones", "🔐 Accesos Temporales", "👤 Gestión de Usuarios", "💾 Respaldo y Restauración"],
-    "admin": TODOS_LOS_MODULOS + ["🏫 Grupos y Salones", "🔐 Accesos Temporales", "👤 Gestión de Usuarios", "💾 Respaldo y Restauración"],
-    "coordinador": TODOS_LOS_MODULOS + ["🏫 Grupos y Salones", "🔐 Accesos Temporales", "👤 Gestión de Usuarios", "💾 Respaldo y Restauración"],
-    "vocal": ["📊 Resumen General", "🔎 Visualizador General", "👥 Directorio de Catequizandos", "📋 Control de Asistencias"],
-    "tesorero": ["📊 Resumen General", "💰 Tesorería"],
-    "tesorera": ["📊 Resumen General", "💰 Tesorería"],
-    "secretario": ["📊 Resumen General", "🔎 Visualizador General", "👥 Directorio de Catequizandos", "📁 Secretaría"],
-    "secretaria": ["📊 Resumen General", "🔎 Visualizador General", "👥 Directorio de Catequizandos", "📁 Secretaría"],
-    "catequista": ["🔎 Visualizador General"],
-}
+etiquetas_menu = [etiqueta for _, etiqueta, _ in opciones_disponibles]
+pagina = st.sidebar.radio("Navegación", etiquetas_menu)
+slug_actual, _, vista_actual = next(item for item in opciones_disponibles if item[1] == pagina)
+st.session_state["modulo_actual"] = slug_actual
 
-if st.session_state["acceso_temporal"]:
-    opciones_menu = TODOS_LOS_MODULOS
-else:
-    opciones_menu = PERMISOS_POR_ROL.get(rol_actual, ["📊 Resumen General"])
-
-pagina = st.sidebar.radio("Navegación", opciones_menu)
-
-if not es_admin:
+# Claves temporales acotadas (para cualquier rol distinto de Administrador)
+if not es_super_admin:
     st.sidebar.divider()
-    if st.session_state["acceso_temporal"]:
-        st.sidebar.info("🔓 Acceso temporal activo")
+    tmp_info = st.session_state.get("tmp_info")
+    if st.session_state.get("acceso_temporal") and tmp_info:
+        modo_lbl = "Solo lectura" if tmp_info.get("tmp_solo_lectura") else "Lectura y registro"
+        st.sidebar.info(
+            f"🔓 Clave temporal **{tmp_info.get('tmp_codigo')}**\n\n"
+            f"Módulos: `{', '.join(tmp_info.get('tmp_modulos', []))}`\n\n"
+            f"Modo: **{modo_lbl}** • Expira: {tmp_info.get('tmp_expira_peru', '-')}"
+        )
+        if st.sidebar.button("Quitar clave temporal", use_container_width=True):
+            st.session_state["access_token"] = st.session_state.get("base_access_token", "")
+            st.session_state["permisos"] = st.session_state.get("base_permisos", {})
+            st.session_state["tmp_info"] = None
+            st.session_state["acceso_temporal"] = False
+            st.cache_data.clear()
+            st.rerun()
     else:
         with st.sidebar.expander("🔑 ¿Tienes clave temporal?"):
             clave_ingresada = st.text_input("Código temporal", placeholder="Ej: TMP-A1B2C3")
@@ -251,15 +349,22 @@ if not es_admin:
                 try:
                     r = requests.post(
                         f"{API_URL}/api/v1/admin/validar-clave-temporal",
-                        json={"codigo": clave_ingresada},
+                        json={"codigo": clave_ingresada.strip().upper()},
                         headers=_auth_headers(),
-                        timeout=15
+                        timeout=15,
                     )
                     if r.status_code == 200:
+                        data_tmp = r.json()
+                        if data_tmp.get("access_token"):
+                            st.session_state["access_token"] = data_tmp["access_token"]
+                        st.session_state["permisos"] = data_tmp.get("permisos", permisos_actuales)
+                        st.session_state["tmp_info"] = data_tmp
                         st.session_state["acceso_temporal"] = True
+                        st.cache_data.clear()
+                        st.success(data_tmp.get("mensaje", "Acceso temporal activado."))
                         st.rerun()
                     else:
-                        st.error(r.json().get("detail", "Clave inválida."))
+                        st.error(_extraer_error_resp(r, "Clave inválida."))
                 except Exception as e:
                     st.error(f"Error de conexión: {e}")
 
@@ -269,30 +374,15 @@ if st.sidebar.button("🔄 Actualizar datos", use_container_width=True):
 
 st.sidebar.divider()
 if st.sidebar.button("🚪 Cerrar sesión", use_container_width=True):
-    st.session_state["admin_logueado"] = False
-    st.session_state["admin_info"] = ""
-    st.session_state["admin_rol"] = ""
-    st.session_state["access_token"] = ""
-    st.session_state["acceso_temporal"] = False
-    st.session_state.pop("anio_seleccionado", None)
-    st.session_state.pop("anio_activo", None)
+    _limpiar_sesion()
     st.cache_data.clear()
     st.rerun()
+
+# Aviso visual de solo lectura si el rol/clave actual no tiene permiso de escritura en este módulo
+if slug_actual not in {"resumen", "visualizador"} and "escribir" not in permisos_actuales.get(slug_actual, []):
+    st.info("👁️ Tu rol (o clave temporal) tiene acceso de **solo lectura** en este módulo.")
 
 # =========================================================
 # ENRUTADOR DE VISTAS
 # =========================================================
-RUTAS = {
-    "📊 Resumen General": mostrar_resumen,
-    "🔎 Visualizador General": mostrar_visualizador,
-    "👥 Directorio de Catequizandos": mostrar_directorio,
-    "📋 Control de Asistencias": mostrar_asistencias,
-    "💰 Tesorería": mostrar_tesoreria,
-    "📁 Secretaría": mostrar_secretaria,
-    "🏫 Grupos y Salones": mostrar_grupos,
-    "🔐 Accesos Temporales": mostrar_accesos_temporales,
-    "👤 Gestión de Usuarios": mostrar_gestion_usuarios,
-    "💾 Respaldo y Restauración": mostrar_respaldo,
-}
-
-RUTAS[pagina]()
+vista_actual()
