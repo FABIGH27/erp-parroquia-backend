@@ -103,6 +103,10 @@ class Pago(Base):
     metodo_pago = Column(Enum("Efectivo", "Yape", "Transferencia"), nullable=False)
     fecha_hora = Column(TIMESTAMP, server_default=func.now())
     anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
+    archivo_key = Column(String(255), nullable=True)
+    archivo_nombre = Column(String(150), nullable=True)
+    archivo_mime = Column(String(80), nullable=True)
+    archivo_tamano = Column(Integer, nullable=True)
 
 
 class DocumentoRequisito(Base):
@@ -180,21 +184,3 @@ class ConfiguracionSistema(Base):
 
     clave = Column(String(50), primary_key=True)
     valor = Column(String(100), nullable=False)
-
-
-class Pago(Base):
-    __tablename__ = "pagos"
-
-    id_pago = Column(BigInteger, primary_key=True, autoincrement=True)
-    id_cateq = Column(Integer, ForeignKey("catequizandos.id_cateq", ondelete="RESTRICT"), nullable=False)
-    id_usuario = Column(Integer, ForeignKey("usuarios.id_usuario", ondelete="RESTRICT"), nullable=False)
-    id_concepto = Column(Integer, ForeignKey("conceptos_pago.id_concepto", ondelete="RESTRICT"), nullable=False)
-    monto = Column(Numeric(10, 2), nullable=False)
-    metodo_pago = Column(Enum("Efectivo", "Yape", "Transferencia"), nullable=False)
-    fecha_hora = Column(TIMESTAMP, server_default=func.now())
-    codigo_boleta = Column(String(50), nullable=True)
-    anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
-    archivo_key = Column(String(255), nullable=True)
-    archivo_nombre = Column(String(150), nullable=True)
-    archivo_mime = Column(String(80), nullable=True)
-    archivo_tamano = Column(Integer, nullable=True)
