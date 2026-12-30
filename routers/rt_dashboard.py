@@ -431,10 +431,6 @@ def restaurar_backup_completo(
         raise HTTPException(status_code=500, detail=f"Error al restaurar backup: {str(e)}")
 
 
-class AnioActivoUpdate(BaseModel):
-    anio: int
-
-
 @router.get("/api/v1/admin/ciclos", tags=["Seguridad y Accesos"])
 def listar_ciclos_disponibles(db: Session = Depends(get_db)):
     anio_activo = obtener_anio_activo(db)
@@ -450,14 +446,45 @@ def listar_ciclos_disponibles(db: Session = Depends(get_db)):
     }
 
 
+class AnioActivoUpdate(BaseModel):
+    anio: int
+    confirmacion: str = ""
+
+
 @router.put("/api/v1/admin/anio-activo", tags=["Seguridad y Accesos"])
 def actualizar_anio_activo(
     datos: AnioActivoUpdate,
     db: Session = Depends(get_db),
-    _: models.Usuario = Depends(requerir_admin),
+    usuario_actual: models.Usuario = Depends(requerir_admin),
 ):
-    if datos.anio < 2024 or datos.anio > 2100:
-        raise HTTPException(status_code=400, detail="Año de ciclo no válido.")
+    rol = (usuario_actual.rol.nombre_rol if usuario_actual.rol else "").strip().lower()
+    if rol not in {"administrador", "admin"}:
+        raise HTTPException(
+            status_code=403,
+            detail="Solo un Administrador principal puede cambiar el año operativo.",
+        )
+
+    anio_actual = obtener_anio_activo(db)
+    if datos.anio == anio_actual:
+        return {"mensaje": f"El sistema ya opera en {datos.anio}", "anio_activo": anio_actual}
+
+    esperado = f"CAMBIAR-{datos.anio}"
+    if datos.confirmacion.strip().upper() != esperado:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Confirmación requerida. Escribe exactamente: {esperado}",
+        )
+
+    existe_en_db = db.query(models.Catequizando.id_cateq).filter(
+        models.Catequizando.anio_ciclo == datos.anio
+    ).first() is not None
+    max_anio_nuevo = datetime.utcnow().year + 1
+
+    if not existe_en_db and (datos.anio < 2024 or datos.anio > max_anio_nuevo):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Para una promoción nueva solo se permite hasta {max_anio_nuevo}.",
+        )
 
     cfg = db.query(models.ConfiguracionSistema).filter(
         models.ConfiguracionSistema.clave == "anio_activo"
@@ -466,5 +493,16 @@ def actualizar_anio_activo(
         cfg.valor = str(datos.anio)
     else:
         db.add(models.ConfiguracionSistema(clave="anio_activo", valor=str(datos.anio)))
+
+    # Evita que códigos SRV activos del ciclo anterior sigan registrando en el nuevo año
+    revocados = db.query(models.CodigoServicio).filter(
+        models.CodigoServicio.anio_ciclo != datos.anio,
+        models.CodigoServicio.activo == True,
+    ).update({"activo": False}, synchronize_session=False)
+
     db.commit()
-    return {"mensaje": f"Año operativo actualizado a {datos.anio}", "anio_activo": datos.anio}
+    return {
+        "mensaje": f"Año operativo actualizado de {anio_actual} a {datos.anio}",
+        "anio_activo": datos.anio,
+        "codigos_apk_revocados": revocados,
+    }

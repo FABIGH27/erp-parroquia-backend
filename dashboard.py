@@ -3,7 +3,7 @@ import streamlit as st
 
 st.set_page_config(page_title="ERP Parroquia - Confirmación", layout="wide")
 
-from utils.api import API_URL, api_get
+from utils.api import API_URL, ahora_peru, api_get
 from utils.estilos import _img_b64, aplicar_estilo_franciscano
 from views.vista_resumen import mostrar_resumen
 from views.vista_visualizador import mostrar_visualizador
@@ -150,32 +150,65 @@ if anio_elegido != anio_activo_srv:
 
 if rol_actual in ["administrador", "admin"]:
     with st.sidebar.expander("⚙️ Cambiar Año Operativo"):
-        st.caption("Define el año en el que operarán el Dashboard y la APK móvil.")
+        st.caption(
+            "Define el año en el que operarán el Dashboard, la APK móvil y el Portal. "
+            "No borra datos de años anteriores."
+        )
+        max_permitido = max(int(anio_activo_srv), ahora_peru().year + 1)
         nuevo_anio = st.number_input(
             "Año activo:",
             min_value=2024,
-            max_value=2100,
+            max_value=max_permitido,
             value=int(anio_activo_srv),
             step=1,
             key="input_nuevo_anio_activo",
         )
-        if st.button("Guardar Año Activo", use_container_width=True, key="btn_guardar_anio"):
-            try:
-                r_anio = requests.put(
-                    f"{API_URL}/api/v1/admin/anio-activo",
-                    json={"anio": int(nuevo_anio)},
-                    headers=_auth_headers(),
-                    timeout=15,
-                )
-                if r_anio.status_code == 200:
-                    st.session_state["anio_seleccionado"] = int(nuevo_anio)
-                    st.cache_data.clear()
-                    st.success(f"Año operativo cambiado a {int(nuevo_anio)}.")
-                    st.rerun()
-                else:
-                    st.error(r_anio.json().get("detail", "No se pudo actualizar el año operativo."))
-            except Exception as e:
-                st.error(f"Error de conexión: {e}")
+
+        if int(nuevo_anio) != int(anio_activo_srv):
+            frase_esperada = f"CAMBIAR-{int(nuevo_anio)}"
+            st.warning(
+                f"Al cambiar de **{anio_activo_srv}** a **{int(nuevo_anio)}**, "
+                "la APK y el Portal pasarán a consultar ese año y se revocarán los códigos SRV activos del año anterior."
+            )
+            texto_conf = st.text_input(
+                f"Escribe {frase_esperada} para confirmar:",
+                key="input_conf_anio_activo",
+            )
+            if st.button(
+                "Confirmar Cambio de Año",
+                use_container_width=True,
+                key="btn_guardar_anio",
+                disabled=(texto_conf.strip().upper() != frase_esperada),
+            ):
+                try:
+                    r_anio = requests.put(
+                        f"{API_URL}/api/v1/admin/anio-activo",
+                        json={
+                            "anio": int(nuevo_anio),
+                            "confirmacion": texto_conf.strip().upper(),
+                        },
+                        headers=_auth_headers(),
+                        timeout=15,
+                    )
+                    if r_anio.status_code == 200:
+                        res = r_anio.json()
+                        st.session_state["anio_seleccionado"] = int(nuevo_anio)
+                        st.cache_data.clear()
+                        st.success(
+                            f"Año operativo cambiado a {int(nuevo_anio)} "
+                            f"(códigos APK revocados: {res.get('codigos_apk_revocados', 0)})."
+                        )
+                        st.rerun()
+                    else:
+                        try:
+                            msg = r_anio.json().get("detail", r_anio.text)
+                        except Exception:
+                            msg = r_anio.text
+                        st.error(msg)
+                except Exception as e:
+                    st.error(f"Error de conexión: {e}")
+        else:
+            st.caption(f"Actualmente operando en **{anio_activo_srv}**.")
 
 st.sidebar.divider()
 
