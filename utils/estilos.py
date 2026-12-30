@@ -2,6 +2,7 @@ import os
 import base64
 import streamlit as st
 
+
 @st.cache_data(show_spinner=False)
 def _img_b64(ruta: str) -> str:
     carpeta = os.path.dirname(ruta) or "."
@@ -15,6 +16,7 @@ def _img_b64(ruta: str) -> str:
                 with open(os.path.join(carpeta, archivo), "rb") as f:
                     return f"data:{mime};base64,{base64.b64encode(f.read()).decode()}"
     return ""
+
 
 def mostrar_encabezado_modulo(titulo: str, subtitulo: str, ruta_icono: str):
     uri = _img_b64(ruta_icono)
@@ -33,6 +35,7 @@ def mostrar_encabezado_modulo(titulo: str, subtitulo: str, ruta_icono: str):
         f'</div></div>'
     )
     st.markdown(html, unsafe_allow_html=True)
+
 
 def aplicar_estilo_franciscano():
     st.markdown("""
@@ -66,16 +69,12 @@ def aplicar_estilo_franciscano():
         background-color: #9C6644 !important;
         font-weight: 600;
     }
-    [data-testid="stSidebar"] [data-testid="stExpander"] {
-        background-color: #3E2C22 !important;
-        border: 1px solid #9C6644 !important;
-        border-radius: 12px !important;
-    }
-    [data-testid="stSidebar"] [data-testid="stExpander"] summary,
-    [data-testid="stSidebar"] [data-testid="stExpander"] summary * {
-        color: #F5EFE6 !important;
-    }
     [data-testid="stSidebar"] input {
+        background-color: #2B1E17 !important;
+        color: #F5EFE6 !important;
+        border: 1px solid #9C6644 !important;
+    }
+    [data-testid="stSidebar"] code {
         background-color: #2B1E17 !important;
         color: #F5EFE6 !important;
         border: 1px solid #9C6644 !important;
@@ -111,23 +110,70 @@ def aplicar_estilo_franciscano():
         border: 1px solid #EADFD3;
         box-shadow: 0 4px 12px rgba(46, 32, 24, 0.04);
     }
-    [data-testid="stAlert"] {
+
+    /* Alertas en área principal */
+    [data-testid="stAlert"],
+    [data-testid="stAlertContainer"],
+    [data-testid="stNotification"],
+    div[data-baseweb="notification"] {
         background-color: #EFE6DA !important;
         border: 1px solid #D4A373 !important;
         border-left: 5px solid #9C6644 !important;
         border-radius: 12px !important;
         color: #2E2018 !important;
     }
-    [data-testid="stAlert"] * {
+    [data-testid="stAlert"] [data-testid="stAlertContainer"],
+    [data-testid="stAlert"] [data-testid="stNotification"],
+    [data-testid="stAlert"] div[data-baseweb="notification"],
+    [data-testid="stAlert"] div[role="alert"],
+    [data-testid="stAlertContainer"] div[data-baseweb="notification"],
+    [data-testid="stAlertContainer"] div[role="alert"],
+    [data-testid="stNotification"] div[role="alert"] {
+        background-color: transparent !important;
+        border: none !important;
+        border-radius: 0 !important;
+    }
+    [data-testid="stAlert"] *,
+    [data-testid="stAlertContainer"] *,
+    [data-testid="stNotification"] *,
+    div[data-baseweb="notification"] * {
         color: #2E2018 !important;
     }
-    [data-testid="stSidebar"] [data-testid="stAlert"] {
+
+    /* Alertas en sidebar oscuro (evita caja amarilla pálida con texto claro) */
+    [data-testid="stSidebar"] [data-testid="stAlert"],
+    [data-testid="stSidebar"] [data-testid="stAlertContainer"],
+    [data-testid="stSidebar"] [data-testid="stNotification"],
+    [data-testid="stSidebar"] div[data-baseweb="notification"],
+    [data-testid="stSidebar"] div[role="alert"] {
         background-color: #3E2C22 !important;
         border: 1px solid #9C6644 !important;
-    }
-    [data-testid="stSidebar"] [data-testid="stAlert"] * {
+        border-left: 5px solid #D4A373 !important;
+        border-radius: 12px !important;
         color: #F5EFE6 !important;
     }
+    [data-testid="stSidebar"] [data-testid="stAlert"] [data-testid="stAlertContainer"],
+    [data-testid="stSidebar"] [data-testid="stAlert"] [data-testid="stNotification"],
+    [data-testid="stSidebar"] [data-testid="stAlert"] div[data-baseweb="notification"],
+    [data-testid="stSidebar"] [data-testid="stAlert"] div[role="alert"],
+    [data-testid="stSidebar"] [data-testid="stAlertContainer"] div[data-baseweb="notification"],
+    [data-testid="stSidebar"] [data-testid="stAlertContainer"] div[role="alert"],
+    [data-testid="stSidebar"] [data-testid="stNotification"] div[role="alert"],
+    [data-testid="stSidebar"] [data-testid="stAlertContainer"] > div,
+    [data-testid="stSidebar"] div[data-baseweb="notification"] > div,
+    [data-testid="stSidebar"] div[role="alert"] > div {
+        background-color: transparent !important;
+        border: none !important;
+        border-radius: 0 !important;
+    }
+    [data-testid="stSidebar"] [data-testid="stAlert"] *,
+    [data-testid="stSidebar"] [data-testid="stAlertContainer"] *,
+    [data-testid="stSidebar"] [data-testid="stNotification"] *,
+    [data-testid="stSidebar"] div[data-baseweb="notification"] *,
+    [data-testid="stSidebar"] div[role="alert"] * {
+        color: #F5EFE6 !important;
+    }
+
     .stButton > button[kind="primary"], .stFormSubmitButton > button {
         background-color: #9C6644 !important;
         color: #FFFFFF !important;
@@ -153,7 +199,8 @@ def aplicar_estilo_franciscano():
         color: #9C6644 !important;
         border-top: 3px solid #9C6644 !important;
     }
-        /* Fix de contraste para Expander en Sidebar */
+
+    /* Fix consolidado para Expander, Selectbox y NumberInput en Sidebar */
     [data-testid="stSidebar"] [data-testid="stExpander"] {
         background-color: #3E2C22 !important;
         border: 1px solid #9C6644 !important;
@@ -170,25 +217,8 @@ def aplicar_estilo_franciscano():
         color: #F5EFE6 !important;
         fill: #F5EFE6 !important;
     }
-    
-    /* Fix de contraste para Selectbox y Number Input en Sidebar */
     [data-testid="stSidebar"] [data-baseweb="select"] > div,
-    [data-testid="stSidebar"] [data-testid="stNumberInputContainer"] {
-        background-color: #2B1E17 !important;
-        border-color: #9C6644 !important;
-        color: #F5EFE6 !important;
-    }
-    /* Fix completo para Expander, Selectbox y NumberInput en Sidebar */
-    [data-testid="stSidebar"] [data-testid="stExpander"] summary,
-    [data-testid="stSidebar"] [data-testid="stExpander"] summary:hover {
-        background-color: #3E2C22 !important;
-        color: #F5EFE6 !important;
-        border-radius: 12px !important;
-    }
-    [data-testid="stSidebar"] [data-testid="stExpander"] summary svg {
-        fill: #F5EFE6 !important;
-        color: #F5EFE6 !important;
-    }
+    [data-testid="stSidebar"] [data-testid="stNumberInputContainer"],
     [data-testid="stSidebar"] [data-testid="stSelectbox"] div,
     [data-testid="stSidebar"] [data-testid="stSelectbox"] button,
     [data-testid="stSidebar"] [data-testid="stNumberInput"] div,
@@ -205,6 +235,7 @@ def aplicar_estilo_franciscano():
     }
     </style>
     """, unsafe_allow_html=True)
+
 
 def selector_con_buscador(etiqueta: str, opciones_dict: dict, key_prefix: str, placeholder: str = "Buscar por DNI, nombre o ID..."):
     filtro = st.text_input(
