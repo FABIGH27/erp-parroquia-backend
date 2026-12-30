@@ -1,29 +1,34 @@
-from datetime import datetime, timedelta
+import os
+from datetime import datetime, timedelta, timezone
+import bcrypt
 from jose import jwt
-import bcrypt  # Usamos bcrypt directamente, sin el intermediario passlib
 
-# Llave maestra para encriptar los tokens.
-SECRET_KEY = "clave_secreta_erp_parroquia_juliaca_2026"
+# Lee la clave desde Render (Environment Variables). El valor por defecto es solo para pruebas locales.
+SECRET_KEY = os.getenv("SECRET_KEY", "clave_local_solo_desarrollo_cambiar_en_render")
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 120
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "480"))  # 8 horas
 
-def obtener_hash_password(password: str):
-    # bcrypt requiere que la contraseña se convierta a bytes antes de encriptar
-    pwd_bytes = password.encode('utf-8')
+
+def obtener_hash_password(password: str) -> str:
+    pwd_bytes = password.encode("utf-8")
     salt = bcrypt.gensalt()
-    hashed_password = bcrypt.hashpw(pwd_bytes, salt)
-    # Lo decodificamos a string normal para poder guardarlo en el VARCHAR de MySQL
-    return hashed_password.decode('utf-8')
+    return bcrypt.hashpw(pwd_bytes, salt).decode("utf-8")
 
-def verificar_password(plain_password: str, hashed_password: str):
-    # Convertimos ambas a bytes para que el algoritmo matemático las compare de forma segura
-    password_byte_enc = plain_password.encode('utf-8')
-    hashed_password_byte_enc = hashed_password.encode('utf-8')
-    return bcrypt.checkpw(password_byte_enc, hashed_password_byte_enc)
 
-def crear_token_acceso(data: dict):
+def verificar_password(plain_password: str, hashed_password: str) -> bool:
+    if not plain_password or not hashed_password:
+        return False
+    try:
+        return bcrypt.checkpw(
+            plain_password.encode("utf-8"),
+            hashed_password.encode("utf-8"),
+        )
+    except ValueError:
+        return False
+
+
+def crear_token_acceso(data: dict) -> str:
     to_encode = data.copy()
-    expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
-    return encoded_jwt
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)

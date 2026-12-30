@@ -4,9 +4,9 @@ from sqlalchemy.orm import Session
 import models
 import schemas
 from database import get_db
-from routers.rt_deps import _a_hora_peru, obtener_anio_activo, requerir_rol_tesoreria
+from routers.rt_deps import _a_hora_peru, obtener_anio_activo, requerir_rol_tesoreria, obtener_usuario_actual
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(obtener_usuario_actual)])
 
 
 @router.get("/tesoreria/balance")

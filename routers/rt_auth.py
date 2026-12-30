@@ -9,6 +9,7 @@ import models
 import schemas
 import security
 from database import get_db
+from routers.rt_deps import obtener_usuario_actual, requerir_admin
 
 router = APIRouter()
 
@@ -23,29 +24,12 @@ def estado_servidor():
     return {"mensaje": "El servidor FastAPI está corriendo y protegido con JWT"}
 
 
-@router.post("/registro")
-def registrar_usuario_prueba(dni: str, nombres: str, password_plana: str, db: Session = Depends(get_db)):
-    usuario_existente = db.query(models.Usuario).filter(models.Usuario.dni == dni).first()
-    if usuario_existente:
-        raise HTTPException(status_code=400, detail="El DNI ya está registrado")
-
-    password_encriptada = security.obtener_hash_password(password_plana)
-
-    nuevo_usuario = models.Usuario(
-        id_rol=1,
-        dni=dni,
-        nombres=nombres,
-        password_hash=password_encriptada
-    )
-    db.add(nuevo_usuario)
-    db.commit()
-    db.refresh(nuevo_usuario)
-    return {"mensaje": "Usuario creado exitosamente", "usuario": nuevo_usuario.nombres}
-
-
 @router.post("/login")
 def iniciar_sesion(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
-    usuario = db.query(models.Usuario).filter(models.Usuario.dni == form_data.username).first()
+    usuario = db.query(models.Usuario).filter(
+        models.Usuario.dni == form_data.username,
+        models.Usuario.estado == True
+    ).first()
 
     if not usuario or not security.verificar_password(form_data.password, usuario.password_hash):
         raise HTTPException(
@@ -67,7 +51,7 @@ def iniciar_sesion(form_data: OAuth2PasswordRequestForm = Depends(), db: Session
 @router.post("/api/v1/admin/login")
 def login_admin(datos: LoginAdminRequest, db: Session = Depends(get_db)):
     usuario = db.query(models.Usuario).filter(
-        models.Usuario.dni == datos.dni,
+        models.Usuario.dni == datos.dni.strip(),
         models.Usuario.estado == True
     ).first()
 
@@ -75,20 +59,32 @@ def login_admin(datos: LoginAdminRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=403, detail="Usuario no encontrado o inactivo.")
 
     es_valida = False
-    if usuario.password_hash == datos.password:
+    try:
+        es_valida = security.verificar_password(datos.password, usuario.password_hash)
+    except Exception:
+        es_valida = False
+
+    # Migración automática: si aún existía una clave antigua en texto plano, se encripta a bcrypt
+    if not es_valida and usuario.password_hash == datos.password:
+        usuario.password_hash = security.obtener_hash_password(datos.password)
+        db.commit()
         es_valida = True
-    else:
-        try:
-            es_valida = security.verificar_password(datos.password, usuario.password_hash)
-        except Exception:
-            es_valida = False
 
     if not es_valida:
         raise HTTPException(status_code=401, detail="Contraseña incorrecta.")
 
     nombre_rol = usuario.rol.nombre_rol if usuario.rol else "Administrador"
+    token = security.crear_token_acceso(data={
+        "sub": usuario.dni,
+        "id_rol": usuario.id_rol,
+        "id_usuario": usuario.id_usuario,
+        "rol": nombre_rol
+    })
+
     return {
         "mensaje": "Acceso concedido",
+        "access_token": token,
+        "token_type": "bearer",
         "id_usuario": usuario.id_usuario,
         "usuario": usuario.nombres,
         "rol": nombre_rol
@@ -96,7 +92,11 @@ def login_admin(datos: LoginAdminRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/api/v1/admin/claves-temporales", tags=["Seguridad y Accesos"])
-def crear_clave_temporal(datos: schemas.ClaveTemporalCreate, db: Session = Depends(get_db)):
+def crear_clave_temporal(
+    datos: schemas.ClaveTemporalCreate,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_admin)
+):
     ahora = datetime.utcnow()
     if datos.duracion == "24h":
         expira = ahora + timedelta(hours=24)
@@ -126,7 +126,10 @@ def crear_clave_temporal(datos: schemas.ClaveTemporalCreate, db: Session = Depen
 
 
 @router.get("/api/v1/admin/claves-temporales", tags=["Seguridad y Accesos"])
-def listar_claves_temporales(db: Session = Depends(get_db)):
+def listar_claves_temporales(
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_admin)
+):
     claves = db.query(models.ClaveTemporal).order_by(models.ClaveTemporal.id_clave.desc()).all()
     ahora = datetime.utcnow()
     resultado = []
@@ -142,7 +145,11 @@ def listar_claves_temporales(db: Session = Depends(get_db)):
 
 
 @router.put("/api/v1/admin/claves-temporales/{id_clave}/revocar", tags=["Seguridad y Accesos"])
-def revocar_clave_temporal(id_clave: int, db: Session = Depends(get_db)):
+def revocar_clave_temporal(
+    id_clave: int,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_admin)
+):
     clave = db.query(models.ClaveTemporal).filter(models.ClaveTemporal.id_clave == id_clave).first()
     if not clave:
         raise HTTPException(status_code=404, detail="Clave no encontrada.")
@@ -152,7 +159,11 @@ def revocar_clave_temporal(id_clave: int, db: Session = Depends(get_db)):
 
 
 @router.post("/api/v1/admin/validar-clave-temporal", tags=["Seguridad y Accesos"])
-def validar_clave_temporal(datos: schemas.ClaveTemporalValidar, db: Session = Depends(get_db)):
+def validar_clave_temporal(
+    datos: schemas.ClaveTemporalValidar,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(obtener_usuario_actual)
+):
     clave = db.query(models.ClaveTemporal).filter(
         models.ClaveTemporal.codigo == datos.codigo.strip().upper(),
         models.ClaveTemporal.activa == True
@@ -168,7 +179,11 @@ def validar_clave_temporal(datos: schemas.ClaveTemporalValidar, db: Session = De
 
 
 @router.post("/api/v1/admin/usuarios", tags=["Seguridad y Accesos"])
-def crear_usuario(datos: schemas.UsuarioCreate, db: Session = Depends(get_db)):
+def crear_usuario(
+    datos: schemas.UsuarioCreate,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_admin)
+):
     existe = db.query(models.Usuario).filter(models.Usuario.dni == datos.dni.strip()).first()
     if existe:
         raise HTTPException(status_code=400, detail="Ya existe un usuario registrado con ese DNI.")
@@ -203,7 +218,10 @@ def crear_usuario(datos: schemas.UsuarioCreate, db: Session = Depends(get_db)):
 
 
 @router.get("/api/v1/admin/usuarios", tags=["Seguridad y Accesos"])
-def listar_usuarios(db: Session = Depends(get_db)):
+def listar_usuarios(
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_admin)
+):
     usuarios = db.query(models.Usuario).all()
     return [
         {
@@ -217,7 +235,13 @@ def listar_usuarios(db: Session = Depends(get_db)):
 
 
 @router.delete("/api/v1/admin/usuarios/{id_usuario}", tags=["Seguridad y Accesos"])
-def eliminar_usuario(id_usuario: int, db: Session = Depends(get_db)):
+def eliminar_usuario(
+    id_usuario: int,
+    db: Session = Depends(get_db),
+    usuario_actual: models.Usuario = Depends(requerir_admin)
+):
+    if usuario_actual.id_usuario == id_usuario:
+        raise HTTPException(status_code=400, detail="No puedes eliminar tu propia cuenta.")
     usuario = db.query(models.Usuario).filter(models.Usuario.id_usuario == id_usuario).first()
     if not usuario:
         raise HTTPException(status_code=404, detail="Usuario no encontrado.")

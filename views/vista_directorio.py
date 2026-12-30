@@ -1,12 +1,13 @@
 from io import BytesIO
 import pandas as pd
 import qrcode
-import requests
 import streamlit as st
 from utils.api import (
-    API_URL,
     ahora_peru,
+    api_delete,
     api_get,
+    api_post,
+    api_put,
     COLEGIOS_PARROQUIA,
     ESTADOS_BAUTISMO,
     GRUPOS_OPCIONES,
@@ -54,8 +55,8 @@ def mostrar_directorio():
                 if not dni_nuevo.strip() or not nombres_nuevo.strip() or not apellidos_nuevo.strip():
                     st.warning("Completa al menos DNI, Nombres y Apellidos.")
                 else:
-                    resp_crear = requests.post(
-                        f"{API_URL}/api/v1/catequizandos",
+                    resp_crear = api_post(
+                        "/api/v1/catequizandos",
                         json={
                             "dni": dni_nuevo.strip(),
                             "nombres": nombres_nuevo.strip(),
@@ -266,8 +267,8 @@ def mostrar_directorio():
                         edit_par_ap2 = ea4.text_input("¿De quién es? (Apoderado 2 - Opcional)", value=cat_obj.get("parentesco_apoderado_2_raw", ""))
 
                         if st.form_submit_button("💾 Guardar Cambios", type="primary"):
-                            r_up = requests.put(
-                                f"{API_URL}/api/v1/catequizandos/{cat_obj['ID']}",
+                            r_up = api_put(
+                                f"/api/v1/catequizandos/{cat_obj['ID']}",
                                 json={
                                     "dni": edit_dni.strip(),
                                     "nombres": edit_nom.strip(),
@@ -287,16 +288,24 @@ def mostrar_directorio():
                                 st.success("Datos actualizados correctamente.")
                                 st.rerun()
                             else:
-                                st.error(r_up.json().get("detail", "Error al actualizar."))
+                                try:
+                                    msg = r_up.json().get("detail", r_up.text)
+                                except Exception:
+                                    msg = r_up.text
+                                st.error(f"Error al actualizar ({r_up.status_code}): {msg}")
 
                     if st.button("🗑️ Eliminar este Catequizando", type="secondary", key=f"btn_del_cat_{cat_obj['ID']}"):
-                        r_del = requests.delete(f"{API_URL}/api/v1/catequizandos/{cat_obj['ID']}", timeout=15)
+                        r_del = api_delete(f"/api/v1/catequizandos/{cat_obj['ID']}", timeout=15)
                         if r_del.status_code == 200:
                             st.cache_data.clear()
                             st.success("Catequizando eliminado.")
                             st.rerun()
                         else:
-                            st.error(r_del.json().get("detail", "No se pudo eliminar."))
+                            try:
+                                msg = r_del.json().get("detail", r_del.text)
+                            except Exception:
+                                msg = r_del.text
+                            st.error(f"No se pudo eliminar ({r_del.status_code}): {msg}")
         else:
             st.warning("Aún no hay catequizandos registrados.")
     else:

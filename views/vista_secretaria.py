@@ -1,7 +1,13 @@
 import pandas as pd
-import requests
 import streamlit as st
-from utils.api import API_URL, api_get
+from utils.api import (
+    API_URL,
+    api_delete,
+    api_get,
+    api_post,
+    auth_headers,
+    get_http_session,
+)
 from utils.estilos import mostrar_encabezado_modulo, selector_con_buscador
 from utils.reportes import mostrar_botones_exportacion
 
@@ -29,8 +35,8 @@ def mostrar_secretaria():
                 if not nombre_doc:
                     st.warning("Ingresa el nombre del documento.")
                 else:
-                    r = requests.post(
-                        f"{API_URL}/api/v1/secretaria/documentos",
+                    r = api_post(
+                        "/api/v1/secretaria/documentos",
                         json={"nombre_doc": nombre_doc.strip(), "es_obligatorio": es_obligatorio},
                         timeout=15
                     )
@@ -47,8 +53,8 @@ def mostrar_secretaria():
                 opciones_del_doc = {f"{d['nombre_doc']} (ID: {d['id_doc']})": d["id_doc"] for d in lista_docs}
                 id_doc_sel = selector_con_buscador("Documento a eliminar", opciones_del_doc, "del_doc", placeholder="Buscar documento...")
                 if id_doc_sel and st.button("Eliminar Documento", key="btn_del_doc"):
-                    r_del = requests.delete(
-                        f"{API_URL}/api/v1/secretaria/documentos/{id_doc_sel}",
+                    r_del = api_delete(
+                        f"/api/v1/secretaria/documentos/{id_doc_sel}",
                         timeout=15
                     )
                     if r_del.status_code == 200:
@@ -56,7 +62,11 @@ def mostrar_secretaria():
                         st.success("Documento eliminado del catálogo.")
                         st.rerun()
                     else:
-                        st.error(r_del.json().get("detail", "No se pudo eliminar."))
+                        try:
+                            msg = r_del.json().get("detail", r_del.text)
+                        except Exception:
+                            msg = r_del.text
+                        st.error(msg)
         else:
             st.info("Aún no hay documentos requisito registrados para este año.")
 
@@ -76,8 +86,8 @@ def mostrar_secretaria():
                     btn_exp = st.form_submit_button("Guardar Estado")
 
                     if btn_exp:
-                        resp_e = requests.post(
-                            f"{API_URL}/api/v1/secretaria/expedientes",
+                        resp_e = api_post(
+                            "/api/v1/secretaria/expedientes",
                             json={
                                 "dni_catequizando": opciones_j[alumno_sel],
                                 "id_doc": opciones_d[doc_sel],
@@ -103,7 +113,16 @@ def mostrar_secretaria():
             if cat_consulta:
                 dni_consulta = cat_consulta["DNI"]
                 nombre_consulta = f"{cat_consulta['Nombres']} {cat_consulta['Apellidos']}"
-                resp_exp = requests.get(f"{API_URL}/api/v1/secretaria/expedientes/{dni_consulta}", timeout=15)
+                params_exp = {}
+                if st.session_state.get("anio_seleccionado") is not None:
+                    params_exp["anio"] = st.session_state["anio_seleccionado"]
+
+                resp_exp = get_http_session().get(
+                    f"{API_URL}/api/v1/secretaria/expedientes/{dni_consulta}",
+                    params=params_exp or None,
+                    headers=auth_headers(),
+                    timeout=15
+                )
                 if resp_exp.status_code == 200:
                     docs_alumno = resp_exp.json().get("documentos", [])
                     if docs_alumno:
@@ -119,8 +138,8 @@ def mostrar_secretaria():
                             if opciones_del_exp:
                                 id_exp_sel = selector_con_buscador("Registro de expediente a eliminar", opciones_del_exp, "del_exp")
                                 if id_exp_sel and st.button("Eliminar Registro", key="btn_del_exp"):
-                                    r_del = requests.delete(
-                                        f"{API_URL}/api/v1/secretaria/expedientes/{id_exp_sel}",
+                                    r_del = api_delete(
+                                        f"/api/v1/secretaria/expedientes/{id_exp_sel}",
                                         timeout=15
                                     )
                                     if r_del.status_code == 200:

@@ -6,9 +6,9 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 import models
 from database import get_db
-from routers.rt_deps import _a_hora_peru, obtener_anio_activo
+from routers.rt_deps import _a_hora_peru, obtener_anio_activo, obtener_usuario_actual, requerir_admin
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(obtener_usuario_actual)])
 
 
 @router.get("/api/v1/dashboard/resumen", tags=["Dashboard"])
@@ -159,7 +159,10 @@ def obtener_alertas_dashboard(anio: int | None = None, db: Session = Depends(get
 
 
 @router.get("/api/v1/admin/backup/exportar", tags=["Seguridad y Accesos"])
-def exportar_backup_completo(db: Session = Depends(get_db)):
+def exportar_backup_completo(
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_admin),
+):
     ahora_utc = datetime.utcnow()
     return {
         "fecha_backup": ahora_utc.isoformat(),
@@ -260,7 +263,11 @@ def exportar_backup_completo(db: Session = Depends(get_db)):
 
 
 @router.post("/api/v1/admin/backup/restaurar", tags=["Seguridad y Accesos"])
-def restaurar_backup_completo(datos: Dict[str, Any], db: Session = Depends(get_db)):
+def restaurar_backup_completo(
+    datos: Dict[str, Any],
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_admin),
+):
     resumen = {}
 
     def _parse_fecha(valor):
@@ -444,7 +451,11 @@ def listar_ciclos_disponibles(db: Session = Depends(get_db)):
 
 
 @router.put("/api/v1/admin/anio-activo", tags=["Seguridad y Accesos"])
-def actualizar_anio_activo(datos: AnioActivoUpdate, db: Session = Depends(get_db)):
+def actualizar_anio_activo(
+    datos: AnioActivoUpdate,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_admin),
+):
     if datos.anio < 2024 or datos.anio > 2100:
         raise HTTPException(status_code=400, detail="Año de ciclo no válido.")
 

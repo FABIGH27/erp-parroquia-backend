@@ -1,9 +1,8 @@
 import pandas as pd
-import requests
 import streamlit as st
 from utils.api import (
-    API_URL,
     ahora_peru,
+    api_delete,
     api_get,
     COLEGIOS_PARROQUIA,
     TEMAS_CATEQUESIS,
@@ -114,7 +113,7 @@ def mostrar_asistencias():
                         placeholder="Buscar por DNI, nombre, ID o fecha..."
                     )
                     if id_asis_sel and st.button("Eliminar Asistencia", key=f"btn_del_asis_{nombre_slug}"):
-                        r_del = requests.delete(f"{API_URL}/api/v1/asistencias/{id_asis_sel}", timeout=15)
+                        r_del = api_delete(f"/api/v1/asistencias/{id_asis_sel}", timeout=15)
                         if r_del.status_code == 200:
                             st.cache_data.clear()
                             st.success("Asistencia eliminada.")

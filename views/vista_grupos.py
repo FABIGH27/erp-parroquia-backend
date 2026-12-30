@@ -1,9 +1,8 @@
 import pandas as pd
-import requests
 import streamlit as st
 from utils.api import (
-    API_URL,
     api_get,
+    api_put,
     COLEGIOS_PARROQUIA,
     GRUPOS_OPCIONES,
     SALONES_OPCIONES,
@@ -118,8 +117,8 @@ def mostrar_grupos():
                     if not payload:
                         st.warning("No hay jóvenes dentro de los rangos seleccionados.")
                     else:
-                        r_mas = requests.put(
-                            f"{API_URL}/api/v1/admin/catequizandos/asignar-masivo",
+                        r_mas = api_put(
+                            "/api/v1/admin/catequizandos/asignar-masivo",
                             json=payload,
                             timeout=30
                         )
@@ -166,8 +165,8 @@ def mostrar_grupos():
                         }
                         for _, row in df_editado.iterrows()
                     ]
-                    r_man = requests.put(
-                        f"{API_URL}/api/v1/admin/catequizandos/asignar-masivo",
+                    r_man = api_put(
+                        "/api/v1/admin/catequizandos/asignar-masivo",
                         json=payload_man,
                         timeout=30
                     )

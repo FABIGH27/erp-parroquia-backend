@@ -1,9 +1,10 @@
 import pandas as pd
-import requests
 import streamlit as st
 from utils.api import (
     API_URL,
     api_get,
+    auth_headers,
+    get_http_session,
     TEMAS_CATEQUESIS,
     MISAS_ANUALES,
     ACTIVIDADES_PARROQUIALES,
@@ -43,7 +44,11 @@ def mostrar_visualizador():
         id_mostrar = st.session_state.get("ficha_id_actual")
         if id_mostrar:
             with st.spinner("Cargando ficha integral..."):
-                r_ficha = requests.get(f"{API_URL}/api/v1/catequizandos/{id_mostrar}/ficha-completa", timeout=15)
+                r_ficha = get_http_session().get(
+                    f"{API_URL}/api/v1/catequizandos/{id_mostrar}/ficha-completa",
+                    headers=auth_headers(),
+                    timeout=15
+                )
 
             if r_ficha.status_code == 200:
                 ficha = r_ficha.json()

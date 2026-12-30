@@ -1,11 +1,15 @@
 import json
 from io import BytesIO
 import pandas as pd
-import requests
 import streamlit as st
 from utils.api import (
     API_URL,
     ahora_peru,
+    api_delete,
+    api_post,
+    api_put,
+    auth_headers,
+    get_http_session,
     COLEGIOS_PARROQUIA,
     TEMAS_CATEQUESIS,
     MISAS_ANUALES,
@@ -13,6 +17,14 @@ from utils.api import (
 )
 from utils.estilos import selector_con_buscador
 from utils.reportes import generar_excel
+
+
+def _get_auth(ruta: str, timeout: int = 15):
+    return get_http_session().get(
+        f"{API_URL}{ruta}",
+        headers=auth_headers(),
+        timeout=timeout,
+    )
 
 
 def mostrar_accesos_temporales():
@@ -56,8 +68,8 @@ def mostrar_accesos_temporales():
             hora_limite_str = hora_lim.strftime("%H:%M")
 
         if st.button("🔑 Generar Código de Servicio APK", type="primary", key="btn_gen_srv"):
-            r_srv = requests.post(
-                f"{API_URL}/api/v1/admin/codigos-servicio",
+            r_srv = api_post(
+                "/api/v1/admin/codigos-servicio",
                 json={
                     "tipo_asistencia": tipo_srv,
                     "colegio_permitido": colegio_srv,
@@ -79,7 +91,7 @@ def mostrar_accesos_temporales():
 
         st.divider()
         st.subheader("Códigos de Servicio Recientes")
-        resp_srv = requests.get(f"{API_URL}/api/v1/admin/codigos-servicio", timeout=15)
+        resp_srv = _get_auth("/api/v1/admin/codigos-servicio", timeout=15)
         if resp_srv.status_code == 200 and resp_srv.json():
             lista_srv = resp_srv.json()
             st.dataframe(pd.DataFrame(lista_srv), use_container_width=True, hide_index=True)
@@ -92,8 +104,8 @@ def mostrar_accesos_temporales():
                 }
                 srv_rev = st.selectbox("Revocar un código activo en vivo:", list(opciones_rev_srv.keys()), key="sel_rev_srv")
                 if st.button("🚫 Revocar Código APK Ahora", key="btn_rev_srv"):
-                    r_rev = requests.put(
-                        f"{API_URL}/api/v1/admin/codigos-servicio/{opciones_rev_srv[srv_rev]}/revocar",
+                    r_rev = api_put(
+                        f"/api/v1/admin/codigos-servicio/{opciones_rev_srv[srv_rev]}/revocar",
                         timeout=15
                     )
                     if r_rev.status_code == 200:
@@ -118,8 +130,8 @@ def mostrar_accesos_temporales():
             }
             seleccion_dur = st.selectbox("Duración de la clave", list(duracion_map.keys()))
             if st.form_submit_button("Generar Nueva Clave"):
-                r = requests.post(
-                    f"{API_URL}/api/v1/admin/claves-temporales",
+                r = api_post(
+                    "/api/v1/admin/claves-temporales",
                     json={"duracion": duracion_map[seleccion_dur]},
                     timeout=15
                 )
@@ -132,7 +144,7 @@ def mostrar_accesos_temporales():
 
         st.divider()
         st.subheader("Claves Registradas")
-        resp_claves = requests.get(f"{API_URL}/api/v1/admin/claves-temporales", timeout=15)
+        resp_claves = _get_auth("/api/v1/admin/claves-temporales", timeout=15)
         if resp_claves.status_code == 200 and resp_claves.json():
             claves = resp_claves.json()
             st.dataframe(pd.DataFrame(claves), use_container_width=True, hide_index=True)
@@ -142,8 +154,8 @@ def mostrar_accesos_temporales():
                 opciones_rev = {f"{c['Código']} (Expira: {c['Expira (UTC)']})": c["ID"] for c in activas}
                 clave_rev = st.selectbox("Revocar una clave activa:", list(opciones_rev.keys()))
                 if st.button("🚫 Revocar Clave Seleccionada"):
-                    r_rev = requests.put(
-                        f"{API_URL}/api/v1/admin/claves-temporales/{opciones_rev[clave_rev]}/revocar",
+                    r_rev = api_put(
+                        f"/api/v1/admin/claves-temporales/{opciones_rev[clave_rev]}/revocar",
                         timeout=15
                     )
                     if r_rev.status_code == 200:
@@ -174,8 +186,8 @@ def mostrar_gestion_usuarios():
                 if not dni_u or not nombre_u or not pass_u:
                     st.warning("Completa todos los campos.")
                 else:
-                    r = requests.post(
-                        f"{API_URL}/api/v1/admin/usuarios",
+                    r = api_post(
+                        "/api/v1/admin/usuarios",
                         json={
                             "dni": dni_u,
                             "nombre": nombre_u,
@@ -188,11 +200,15 @@ def mostrar_gestion_usuarios():
                         st.success(f"Usuario **{nombre_u}** ({rol_u}) creado correctamente.")
                         st.rerun()
                     else:
-                        st.error(r.json().get("detail", f"Error ({r.status_code}): {r.text}"))
+                        try:
+                            msg = r.json().get("detail", r.text)
+                        except Exception:
+                            msg = r.text
+                        st.error(f"Error ({r.status_code}): {msg}")
 
     st.divider()
     st.subheader("Usuarios Registrados")
-    resp_u = requests.get(f"{API_URL}/api/v1/admin/usuarios", timeout=15)
+    resp_u = _get_auth("/api/v1/admin/usuarios", timeout=15)
     if resp_u.status_code == 200 and resp_u.json():
         usuarios = resp_u.json()
         st.dataframe(pd.DataFrame(usuarios), use_container_width=True, hide_index=True)
@@ -200,8 +216,8 @@ def mostrar_gestion_usuarios():
         opciones_del = {f"{u['Nombre']} - {u['Rol']} (DNI: {u['DNI']})": u["ID"] for u in usuarios}
         id_u_eliminar = selector_con_buscador("Usuario a eliminar", opciones_del, "del_usuario", placeholder="Buscar por DNI, nombre o rol...")
         if id_u_eliminar and st.button("🗑️ Eliminar Usuario Seleccionado"):
-            r_del = requests.delete(
-                f"{API_URL}/api/v1/admin/usuarios/{id_u_eliminar}",
+            r_del = api_delete(
+                f"/api/v1/admin/usuarios/{id_u_eliminar}",
                 timeout=15
             )
             if r_del.status_code == 200:
@@ -232,7 +248,7 @@ def mostrar_respaldo():
 
         if st.button("🔄 Generar Copia de Seguridad Ahora", type="primary"):
             with st.spinner("Extrayendo todas las tablas desde TiDB Cloud..."):
-                r_bk = requests.get(f"{API_URL}/api/v1/admin/backup/exportar", timeout=120)
+                r_bk = _get_auth("/api/v1/admin/backup/exportar", timeout=120)
 
             if r_bk.status_code == 200:
                 backup_data = r_bk.json()
@@ -287,8 +303,8 @@ def mostrar_respaldo():
                 confirmar = st.checkbox("Confirmo que deseo restaurar estos datos en la base de datos actual.")
                 if confirmar and st.button("♻️ Iniciar Restauración", type="primary"):
                     with st.spinner("Restaurando tablas en orden de dependencias..."):
-                        r_res = requests.post(
-                            f"{API_URL}/api/v1/admin/backup/restaurar",
+                        r_res = api_post(
+                            "/api/v1/admin/backup/restaurar",
                             json=contenido,
                             timeout=60
                         )
@@ -375,8 +391,8 @@ def mostrar_respaldo():
                             })
 
                         with st.spinner("Importando catequizandos..."):
-                            r_imp = requests.post(
-                                f"{API_URL}/api/v1/admin/importar/catequizandos",
+                            r_imp = api_post(
+                                "/api/v1/admin/importar/catequizandos",
                                 json=payload,
                                 timeout=60
                             )

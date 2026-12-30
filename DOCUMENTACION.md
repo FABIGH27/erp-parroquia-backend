@@ -6,14 +6,14 @@ Sistema integral de gestión logística, académica, financiera, documental y de
 
 ## 1. Arquitectura del Sistema
 
-El sistema opera bajo una arquitectura cliente-servidor desacoplada y modular en la nube, conectando una API REST centralizada con un panel web administrativo, una aplicación móvil Android para trabajo en campo y un servicio programado de disponibilidad (*keep-alive*).
+El sistema opera bajo una arquitectura cliente-servidor desacoplada y modular en la nube, conectando una API REST centralizada con un panel web administrativo y dos aplicaciones móviles Android (una operativa para el equipo de catequesis y otra de autogestión en solo lectura para los catequizandos).
 
 ```mermaid
 graph TD
     subgraph Clientes
         WEB["🖥️ Panel Web Administrativo<br/>(Streamlit Cloud - dashboard.py, utils/, views/)"]
-        APK["📱 App Móvil Escáner QR<br/>(Flutter Android - erp_movil_catequesis)"]
-        CRON["⏱️ Keep-Alive<br/>(cron-job.org - 7:00 AM a 9:50 PM PET)"]
+        APK_STAFF["📱 App Móvil Escáner QR<br/>(Flutter Android - erp_movil_catequesis)"]
+        APK_PORTAL["🪪 App Portal del Catequizando<br/>(Flutter Android - portal_catequizandos)"]
     end
 
     subgraph Backend ["⚙️ Backend Centralizado (Render)"]
@@ -25,8 +25,8 @@ graph TD
     end
 
     WEB -->|HTTPS / JSON + Session + Caché 45s| API
-    APK -->|HTTPS / JSON + Cola Offline| API
-    CRON -->|GET /api/v1/health cada 10 min| API
+    APK_STAFF -->|HTTPS / JSON + Cola Offline| API
+    APK_PORTAL -->|HTTPS / JSON Consulta por DNI| API
     API -->|SQLAlchemy ORM| DB
 ```
 
@@ -42,7 +42,7 @@ erp-backend-fastapi/
 ├── routers/                     # Endpoints modularizados del Backend
 │   ├── rt_deps.py               # Dependencias compartidas, RBAC y conversión a Hora Perú
 │   ├── rt_auth.py               # Login Web/JWT, claves temporales y usuarios
-│   ├── rt_catequizandos.py      # CRUD catequizandos, ficha integral, asignación masiva e importación
+│   ├── rt_catequizandos.py      # CRUD catequizandos, ficha integral, consulta portal DNI e importación
 │   ├── rt_asistencias.py        # Escáner QR/manual, asistencias, /health, códigos APK y login móvil
 │   ├── rt_tesoreria.py          # Conceptos, pagos con boleta y balance
 │   ├── rt_secretaria.py         # Documentos requisito y expedientes
@@ -61,7 +61,7 @@ erp-backend-fastapi/
 │   ├── vista_secretaria.py
 │   ├── vista_grupos.py
 │   └── vista_admin.py
-└── assets/                      # Portada, tau e iconografía franciscana
+└── assets/                      # Portada, Tau e iconografía franciscana
 ```
 
 ### Stack Tecnológico
@@ -71,27 +71,27 @@ erp-backend-fastapi/
 | **Backend (API)** | Python 3.11+, FastAPI, SQLAlchemy, Pydantic, `python-jose` (JWT), `passlib` (bcrypt) | Render (`erp-parroquia-api.onrender.com`) | Reglas de negocio, autenticación, RBAC, validaciones en tiempo real, conversión a Hora Perú (`UTC-5`) y migración automática de esquema. |
 | **Base de Datos** | TiDB Cloud (compatible con MySQL) | TiDB Cloud | Almacenamiento relacional persistente con integridad referencial. |
 | **Panel Web** | Python, Streamlit (`@st.cache_data`, `@st.cache_resource`, `@st.fragment`), Pandas, Altair, FPDF, OpenPyXL, QRCode | Streamlit Cloud | Administración integral, gráficos interactivos, reportes Excel/PDF, carnets QR A4, tesorería, secretaría y backups. |
-| **App Móvil** | Flutter (Dart: `mobile_scanner`, `wakelock_plus`, `http`, `flutter_launcher_icons`) | Android (APK Release) | Escáner QR continuo, búsqueda manual, selectores de evento/colegio, soporte offline y alertas en vivo. |
-| **Disponibilidad** | `cron-job.org` | Cloud Scheduler | Peticiones `GET /api/v1/health` cada 10 minutos (7:00 AM – 9:50 PM Hora Perú) para evitar arranques en frío en Render. |
+| **App Escáner QR (Staff)** | Flutter (Dart: `mobile_scanner`, `wakelock_plus`, `http`, `flutter_launcher_icons`) | Android (APK Release) | Escáner QR continuo, búsqueda manual, selectores de evento/colegio, cola offline y alertas en vivo para catequistas y administradores. |
+| **App Portal Catequizandos** | Flutter (Dart: `http`, `shared_preferences`, `qr_flutter`, `flutter_launcher_icons`) | Android (APK Release) | Autogestión en solo lectura por DNI: carnet QR digital, historial de asistencias, estado de documentos y balance de pagos. |
 
 ### Identidad Visual ("Paz y Bien")
-Tanto el Panel Web como la APK comparten una estética franciscana unificada:
+El Panel Web y ambas aplicaciones móviles comparten una estética franciscana unificada:
 - **Café Espresso (`#2B1E17`):** Menú lateral, barras superiores y controles principales.
-- **Crema Cálido (`#F5EFE6`):** Fondo general y contenedores de lectura.
+- **Crema Cálido (`#F5EFE6`):** Fondo general, contenedores de lectura y fondo adaptativo del ícono móvil.
 - **Caramelo / Tierra (`#9C6644`):** Botones primarios, bordes de énfasis, alertas y gráficos interactivos.
 - **Rojo Confirmación (`RGB 170, 24, 24`):** Franja institucional superior en los carnets QR (individuales y en bloque A4).
-- **Tipografía Web:** *Times New Roman / Georgia* con tarjetas blancas redondeadas e iconografía parroquial (`assets/`).
+- **Tipografía e Iconografía:** *Times New Roman / Georgia* en web con tarjetas redondeadas y emblema de la Tau franciscana (`assets/`).
 
 ---
 
-## 2. Optimización de Rendimiento y Disponibilidad
+## 2. Optimización de Rendimiento y Resiliencia
 
-- **Caché Segura en Consultas GET (`utils/api.py`):** Las vistas principales consultan la API a través de `api_get()` respaldada por `@st.cache_data(ttl=45)`. El wrapper valida la respuesta con `raise_for_status()` antes de cachear, evitando que un micro-corte de red deje tablas vacías durante 45 segundos.
-- **Invalidación Automática y Recarga Manual:** Toda operación de escritura (`POST`, `PUT`, `DELETE`, restauración e importación Excel) limpia la caché (`st.cache_data.clear()`) antes de refrescar. Además, el Sidebar incluye el botón **🔄 Actualizar datos** para forzar una lectura en vivo al instante.
+- **Caché Segura en Consultas GET (`utils/api.py`):** Las vistas principales consultan la API mediante `api_get()` respaldada por `@st.cache_data(ttl=45)`. El wrapper valida con `raise_for_status()` antes de cachear, evitando almacenar respuestas vacías ante micro-cortes de red.
+- **Invalidación Automática y Recarga Manual:** Toda operación de escritura (`POST`, `PUT`, `DELETE`, restauración e importación Excel) limpia la caché (`st.cache_data.clear()`) antes de refrescar. Además, el Sidebar incluye el botón **🔄 Actualizar datos** para forzar lecturas en vivo.
 - **Reutilización de Conexiones HTTPS:** `get_http_session()` (`@st.cache_resource`) mantiene una instancia persistente de `requests.Session()`, reduciendo la latencia de negociación TLS frente a Render.
-- **Caché de Recursos Estáticos:** `_img_b64()` utiliza `@st.cache_data` para codificar la portada, el Tau y los íconos una sola vez por sesión.
-- **Renderizado Parcial (`@st.fragment`):** Las tablas filtrables de **Directorio de Catequizandos** y **Control de Asistencias** se ejecutan en fragmentos aislados para que escribir en buscadores o cambiar filtros no recargue el resto de la página.
-- **Control de Arranque en Frío:** `cron-job.org` consulta `/api/v1/health` cada 10 minutos en horario operativo (7:00 AM a 9:50 PM PET), manteniendo la API lista para responder en ~1 segundo.
+- **Caché de Recursos Estáticos:** `_img_b64()` utiliza `@st.cache_data` para codificar la portada, la Tau y los íconos una sola vez por sesión.
+- **Renderizado Parcial (`@st.fragment`):** Las tablas filtrables de **Directorio de Catequizandos** y **Control de Asistencias** se ejecutan en fragmentos aislados para que escribir en buscadores o cambiar filtros no recargue toda la página.
+- **Gestión de Arranque en Frío (Render Free):** El backend se activa bajo demanda sin depender de servicios externos de ping continuo. Al iniciar una jornada operativa, basta con realizar una primera solicitud de calentamiento (`GET /api/v1/health` o abrir el login) y los clientes contemplan tiempos de espera adecuados para absorber el despertar del servicio.
 
 ---
 
@@ -209,8 +209,8 @@ erDiagram
   - *Catequesis:* 26 sesiones (`Tema 1` a `Tema 26`).
   - *Misas:* 30 sesiones (`Misa 1` a `Misa 30`).
   - *Actividades Parroquiales (9):* `Bienvenida`, `Corpus Christi`, `Pollada`, `Marcha por la Paz`, `San Francisco de Asis`, `Retiro Espiritual`, `Confesión`, `Ensayo de Ceremonia`, `Ceremonia`.
-- **Tesorería (Monto Fijo y Boleta):** Al registrar un pago, el backend asigna automáticamente el `monto_base` del concepto seleccionado y registra el **Código de Boleta Física** (`codigo_boleta`) entregado por el catequizando.
-- **Zona Horaria (Hora Perú `UTC-5`):** La base de datos almacena marcas de tiempo en UTC; tanto la API (`_a_hora_peru` en `routers/rt_deps.py`) como el Dashboard (`ahora_peru` en `utils/api.py`) convierten automáticamente las fechas, reportes, backups, horas límite de tardanza, vencimientos de códigos y filtros (*Hoy* / *Por fecha*) a **Hora Perú (UTC-5)**.
+- **Tesorería (Monto Fijo y Boleta):** Al registrar un pago, el backend asigna automáticamente el `monto_base` del concepto seleccionado y exige el **Código de Boleta Física** (`codigo_boleta`) entregado por el catequizando.
+- **Zona Horaria (Hora Perú `UTC-5`):** La base de datos almacena marcas de tiempo en UTC; tanto la API (`_a_hora_peru` en `routers/rt_deps.py`) como el Dashboard (`ahora_peru` en `utils/api.py`) convierten automáticamente fechas, reportes, backups, horas límite de tardanza, vencimientos de códigos y filtros (*Hoy* / *Por fecha*) a **Hora Perú (UTC-5)**.
 - **Formato de Token QR:** `CAT-{DNI}` (actualizado automáticamente si se corrige el DNI del catequizando).
 
 ---
@@ -220,7 +220,7 @@ erDiagram
 ```mermaid
 sequenceDiagram
     actor Admin as Administrador (Web)
-    actor Cat as Catequista / Admin (APK)
+    actor Cat as Catequista / Admin (APK Staff)
     participant API as FastAPI (Render)
     participant DB as TiDB Cloud
 
@@ -246,56 +246,69 @@ sequenceDiagram
 | Rol | Resumen | Visualizador | Directorio | Asistencias | Tesorería | Secretaría | Grupos/Salones | Accesos Temp. | Usuarios | Backups |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Administrador / Coordinador** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **Vocal** | ✅ | ✅ | ✅ | ✅ | 🔑* | 🔑* | ❌ | ❌ | ❌ | ❌ |
+| **Vocal** | 🔑* | 🔑* | 🔑* | 🔑* | 🔑* | 🔑* | ❌ | ❌ | ❌ | ❌ |
 | **Secretario / Secretaria** | ✅ | ✅ | ✅ | 🔑* | 🔑* | ✅ | ❌ | ❌ | ❌ | ❌ |
 | **Tesorero / Tesorera** | ✅ | 🔑* | 🔑* | 🔑* | ✅ | 🔑* | ❌ | ❌ | ❌ | ❌ |
-| **Catequista** | 🔑* | ✅ | ✅ | ✅ | 🔑* | 🔑* | ❌ | ❌ | ❌ | ❌ |
+| **Catequista** | 🔑* | ✅ | 🔑* | 🔑* | 🔑* | 🔑* | ❌ | ❌ | ❌ | ❌ |
 
 > *`🔑*`: Desbloqueable temporalmente en la sesión mediante una **Clave Temporal Web (`TMP-XXXXXX`)** generada por un Administrador (`24h`, `48h`, `7d` o `Indeterminado`, revocable en vivo).*
+
+### Aislamiento en el Portal del Catequizando
+- Acceso estrictamente de **solo lectura** mediante validación de DNI exacto (`/api/v1/portal/consulta/{dni}`).
+- No expone listados globales ni permite operaciones de escritura (`POST`, `PUT`, `DELETE`).
+- Manejo controlado de errores (`HTTP 404`) ante DNIs no registrados.
 
 ---
 
 ## 7. Módulos del Panel Web (`dashboard.py` + `views/`)
 
 1. **📊 Resumen General (`vista_resumen.py`):**
-   - Encabezado con saludo institucional, fecha actual en **Hora Perú (UTC-5)** y portada cacheada.
-   - KPIs principales con **filtro de Asistencias Registradas** (*General*, *Hoy* y *Por fecha*).
-   - **Gráficos Circulares (Dona) Interactivos (Altair)** en paleta franciscana:
-     - *Estado de Pagos por Concepto:* Desplegable por concepto que muestra cuántos pagaron vs. pendientes.
-     - *Expedientes por Documento:* Desplegable por documento requisito que muestra entregados, observados y pendientes.
-   - **Panel de Alertas y Seguimiento** en 3 pestañas (*Pagos Pendientes*, *Documentos Faltantes/Observados* y *Baja Asistencia* configurable), todas con filtros combinables por **Colegio**, **Grupo**, concepto/documento y buscador, con exportación a Excel/PDF.
-2. **🔎 Visualizador General (`vista_visualizador.py`):** Buscador unificado con botón **Buscar Ficha** (consulta en vivo sin caché) que muestra datos personales, grupo/salón, contactos, KPIs individuales y 5 pestañas detalladas (*Tema 1–26*, *Misa 1–30*, *Actividades*, *Pagos* con código de boleta y *Documentos*), con fechas en hora Perú y exportación.
+   - Encabezado institucional, fecha actual en **Hora Perú (UTC-5)** y portada cacheada.
+   - KPIs principales con filtro de **Asistencias Registradas** (*General*, *Hoy* y *Por fecha*).
+   - **Gráficos Circulares (Dona) Interactivos (Altair)** en paleta franciscana: *Estado de Pagos por Concepto* y *Expedientes por Documento*.
+   - **Panel de Alertas y Seguimiento** en 3 pestañas (*Pagos Pendientes*, *Documentos Faltantes/Observados* y *Baja Asistencia* configurable), con filtros combinables por **Colegio**, **Grupo**, concepto/documento y buscador, más exportación a Excel/PDF.
+2. **🔎 Visualizador General (`vista_visualizador.py`):** Buscador unificado con botón **Buscar Ficha** (consulta en vivo sin caché) que muestra datos personales, grupo/salón, contactos, KPIs individuales y 5 pestañas detalladas (*Tema 1–26*, *Misa 1–30*, *Actividades*, *Pagos* con código de boleta y *Documentos*), con exportación.
 3. **👥 Directorio de Catequizandos (`vista_directorio.py`):**
    - Registro y edición completa (DNI, colegio, bautismo, celular del joven y hasta 2 apoderados con parentesco).
    - Tabla aislada con `@st.fragment` y filtros combinables por buscador, colegio y bautismo.
-   - **Carnet QR Individual (`85 x 54 mm`)** con franja superior en **Rojo Confirmación** y descarga en PDF o PNG.
-   - **Impresión de Carnets QR en Bloque A4 (10 por página):** Soporta 3 modos — **Por Colegio, Grupo y/o Salón**, *Todos los filtrados en tabla* o *Selección manual* — ordenando los carnets alfabéticamente por apellido y generando el nombre del archivo PDF automáticamente.
-4. **📋 Control de Asistencias (`vista_asistencias.py`):** Pestañas de Catequesis (26 temas), Misas (30 misas) y Actividades aisladas con `@st.fragment`, columna de colegio, filtros combinables por **Tema/Misa/Actividad**, **Colegio**, **Fecha (*General* / *Hoy* / *Por fecha* en hora Perú)** y buscador, exportación y eliminación de registros erróneos.
+   - **Carnet QR Individual (`85 x 54 mm`)** con franja superior en **Rojo Confirmación** (PDF o PNG) e **Impresión en Bloque A4 (10 por página)** en 3 modos (*Por Colegio/Grupo/Salón*, *Filtrados* o *Selección manual*) ordenados alfabéticamente por apellido.
+4. **📋 Control de Asistencias (`vista_asistencias.py`):** Pestañas de Catequesis (26 temas), Misas (30 misas) y Actividades aisladas con `@st.fragment`, filtros combinables por evento, colegio, fecha en hora Perú y buscador, exportación y eliminación de registros erróneos.
 5. **💰 Tesorería (`vista_tesoreria.py`):**
    - Catálogo anual de conceptos de pago con monto base fijo.
-   - **Registro de Pagos:** Buscador en vivo de catequizando por **DNI o nombre**, asignación automática del **monto fijo** del concepto y campo obligatorio de **Código de Boleta Física** (`Efectivo`, `Yape`, `Transferencia`).
-   - **Historial de Pagos:** Filtros combinables por **Concepto**, **Colegio**, **Grupo** y buscador (DNI, alumno o boleta), total recaudado filtrado, exportación y anulación de pagos.
+   - Registro de pagos con buscador en vivo por **DNI o nombre**, asignación automática de monto y campo obligatorio de **Código de Boleta Física** (`Efectivo`, `Yape`, `Transferencia`).
+   - Historial con filtros combinables (*Concepto*, *Colegio*, *Grupo* y buscador), total recaudado filtrado, exportación y anulación.
 6. **📁 Secretaría (`vista_secretaria.py`):** Catálogo de documentos requisito (obligatorios/opcionales), actualización de expedientes (`Entregado`, `Pendiente`, `Observado`) y consulta/exportación individual en vivo.
-7. **🏫 Grupos y Salones (`vista_grupos.py` — *Admin*):** Asignación masiva por **rangos de letras (A–Z)** según la inicial del apellido (1 a 4 bloques, `Grupo A–D`, `Grupo Único` o `Salón 1–4` con conteo en vivo) + **tabla editable tipo Excel** (`st.data_editor`) para ajustes puntuales.
+7. **🏫 Grupos y Salones (`vista_grupos.py` — *Admin*):** Asignación masiva por **rangos de letras (A–Z)** según la inicial del apellido (1 a 4 bloques con conteo en vivo) + **tabla editable tipo Excel** (`st.data_editor`) para ajustes puntuales.
 8. **🔐 Accesos Temporales (`vista_admin.py` — *Admin*):** Emisión y revocación en vivo de **Códigos de Servicio APK (máx. 4h)** y **Claves Temporales Web**.
 9. **👤 Gestión de Usuarios (`vista_admin.py` — *Admin*):** Creación y eliminación de cuentas del equipo parroquial con alta automática de roles.
 10. **💾 Respaldo y Restauración (`vista_admin.py` — *Admin*):**
-    - Exportación dual (`.json` técnico con `fecha_backup_peru` + `.xlsx` multi-hoja) incluyendo todos los campos extendidos (`colegio`, `grupo`, `salon`, `estado_bautismo`, teléfonos, apoderados, `metodo_registro` y `codigo_boleta`).
+    - Exportación dual (`.json` técnico con `fecha_backup_peru` + `.xlsx` multi-hoja) con todos los campos extendidos.
     - Restauración transaccional desde `.json` respetando llaves foráneas sin sobrescribir registros existentes.
-    - **Importación Masiva desde Excel (`.xlsx`):** Plantilla descargable completa con lectura como texto (`dtype=str`) y soporte para todos los campos obligatorios y opcionales.
+    - **Importación Masiva desde Excel (`.xlsx`):** Plantilla descargable con lectura como texto (`dtype=str`) para preservar DNIs y teléfonos.
 
 ---
 
-## 8. Aplicación Móvil Android (APK - Flutter)
+## 8. Aplicaciones Móviles Android (Flutter)
 
-- **Diseño Franciscano ("Paz y Bien"):** Interfaz adaptada a la paleta café espresso, crema cálido y caramelo tanto en Login como en el escáner y modales, con ícono institucional configurado mediante `flutter_launcher_icons`.
+### 8.1 App de Control y Escáner QR (`erp_movil_catequesis`) — *Equipo Parroquial*
+- **Diseño Franciscano ("Paz y Bien"):** Interfaz en paleta café espresso, crema cálido y caramelo con ícono institucional generado vía `flutter_launcher_icons`.
 - **Login con Turno y Modo Administrador:**
-  - Catequistas/vocales ingresan con Código de Servicio (`SRV-XXXXXX`) bloqueado a un evento y colegio.
-  - Administradores pueden ingresar en modo libre (`ADMIN-LIBRE`) con **selectores en pantalla** para elegir **Tipo** (*Catequesis*, *Misa*, *Actividad Parroquial*), **Detalle** (*Tema 1–26*, *Misa 1–30* o *Actividad*) y **Colegio** (*Todos* o un colegio específico).
-- **Escáner QR + Búsqueda Manual:** Lectura continua de `CAT-{dni}` con flash, pausa, zoom y registro manual por DNI o nombre si el joven olvidó su carnet.
-- **Validaciones en Vivo:** Bloqueo estricto por colegio no permitido (`HTTP 403`) tanto en Códigos de Servicio como en el filtro de colegio del Administrador, control anti-duplicados (`HTTP 409` con confirmación opcional solo para Administradores) y cálculo automático de `Tardanza` en Hora Perú.
-- **Modo Offline:** Encola escaneos localmente con su hora original (`fecha_hora_cliente`) y sincroniza automáticamente al recuperar conexión.
-- **Historial de Escaneados Enriquecido:** Muestra hasta los últimos 15 registros con el **Colegio** del catequizando, el **Tema / Misa / Actividad** registrado, estado, método, hora y todos sus pendientes (`Falta bautizarse`, documentos obligatorios faltantes y deudas exactas).
+  - Catequistas y vocales ingresan con **Código de Servicio (`SRV-XXXXXX`)** bloqueado a un evento y colegio.
+  - Administradores acceden en modo libre (`ADMIN-LIBRE`) con selectores en pantalla para **Tipo**, **Detalle** y **Colegio**.
+- **Escáner QR + Búsqueda Manual:** Lectura continua de `CAT-{dni}` con flash, pausa, zoom y búsqueda manual por DNI o nombre si el joven olvidó su carnet.
+- **Validaciones en Vivo:** Bloqueo estricto por colegio no permitido (`HTTP 403`), control anti-duplicados (`HTTP 409`, con confirmación opcional solo para Administradores) y cálculo automático de `Tardanza` en Hora Perú.
+- **Modo Offline:** Encola escaneos localmente con su marca de tiempo original (`fecha_hora_cliente`) y sincroniza automáticamente al recuperar conexión sin pérdida ni duplicación de datos.
+- **Historial Enriquecido:** Muestra los últimos 15 registros con colegio, evento, estado, método, hora y pendientes del catequizando (bautismo, documentos y pagos).
+
+### 8.2 App Portal del Catequizando (`portal_catequizandos`) — *Jóvenes y Apoderados*
+- **Consulta Directa por DNI:** Permite al catequizando (o a su apoderado) iniciar sesión únicamente con su **DNI de 8 dígitos**, recordando la sesión localmente mediante `shared_preferences`.
+- **Carnet QR Digital (`qr_flutter`):** Renderiza en pantalla el código `CAT-{dni}` listo para ser escaneado en puerta en caso de olvido o deterioro del carnet impreso.
+- **Estado Integral en Tiempo Real (Solo Lectura):**
+  - Datos personales, colegio, grupo, salón y estado de bautismo.
+  - Seguimiento de asistencias acumuladas (Catequesis, Misas y Actividades).
+  - Estado de documentos requisito entregados, observados o pendientes.
+  - Resumen de pagos realizados y saldo pendiente (`Debe S/`).
+- **Identidad Visual:** Estética franciscana coherente con el ecosistema y lanzador Android configurado con la Tau sobre fondo `#F5EFE6`.
 
 ---
 
@@ -303,25 +316,26 @@ sequenceDiagram
 
 | Router | Método | Ruta | Descripción |
 | :--- | :---: | :--- | :--- |
-| **`rt_asistencias.py`** | `GET` | `/api/v1/health` | Estado de salud de la API (monitoreado por `cron-job.org`). |
-| | `POST` | `/api/v1/asistencia` | Registrar asistencia QR/Manual, validar `colegio_permitido` y devolver colegio, evento y alertas. |
+| **`rt_asistencias.py`** | `GET` | `/api/v1/health` | Verificación de estado y disponibilidad de la API. |
+| | `POST` | `/api/v1/asistencia` | Registrar asistencia QR/Manual, validar `colegio_permitido` y devolver alertas. |
 | | `GET` | `/api/v1/asistencias` | Listar asistencias en Hora Perú (`UTC-5`), filtrables por `tipo`. |
 | | `DELETE` | `/api/v1/asistencias/{id_asis}` | Eliminar asistencia duplicada o errónea. |
-| | `POST` | `/api/v1/movil/login` | Login de la APK y validación de código de servicio. |
-| | `GET` | `/api/v1/movil/catequizandos/buscar` | Búsqueda rápida para registro manual en APK. |
+| | `POST` | `/api/v1/movil/login` | Login de la APK de staff y validación de código de servicio. |
+| | `GET` | `/api/v1/movil/catequizandos/buscar` | Búsqueda rápida para registro manual en APK de staff. |
 | | `GET / POST / PUT` | `/api/v1/admin/codigos-servicio` | Gestión y revocación en vivo de códigos APK (máx. 4h). |
 | **`rt_auth.py`** | `POST` | `/api/v1/admin/login` | Login del Dashboard Web. |
 | | `GET / POST / DELETE` | `/api/v1/admin/usuarios` | Gestión de usuarios y roles. |
 | | `GET / POST / PUT` | `/api/v1/admin/claves-temporales` | Gestión, validación y revocación de claves web. |
-| **`rt_catequizandos.py`** | `GET` | `/api/v1/catequizandos` | Listado del directorio con conteos de asistencia. |
+| **`rt_catequizandos.py`** | `GET` | `/api/v1/portal/consulta/{dni}` | Consulta en solo lectura para la APK `portal_catequizandos` (QR, asistencias, pagos y docs). |
+| | `GET` | `/api/v1/catequizandos` | Listado del directorio con conteos de asistencia. |
 | | `POST` | `/api/v1/catequizandos` | Crear catequizando y generar `qr_token`. |
 | | `PUT` | `/api/v1/catequizandos/{id_cateq}` | Actualizar ficha completa. |
 | | `DELETE` | `/api/v1/catequizandos/{id_cateq}` | Eliminar catequizando (protegido si tiene pagos). |
-| | `GET` | `/api/v1/catequizandos/{id_cateq}/ficha-completa` | Ficha integral (asistencias, pagos con boleta y docs en hora Perú). |
+| | `GET` | `/api/v1/catequizandos/{id_cateq}/ficha-completa` | Ficha integral administrativa (asistencias, pagos con boleta y docs en hora Perú). |
 | | `PUT` | `/api/v1/admin/catequizandos/asignar-masivo` | Asignación masiva de grupos y salones. |
-| | `POST` | `/api/v1/admin/importar/catequizandos` | Importación masiva desde Excel (soporta campos completos). |
+| | `POST` | `/api/v1/admin/importar/catequizandos` | Importación masiva desde Excel. |
 | **`rt_tesoreria.py`** | `GET / POST` | `/api/v1/tesoreria/conceptos` | Listar y crear conceptos de pago. |
-| | `GET / POST` | `/api/v1/tesoreria/pagos` | Listar historial (con boleta, colegio, grupo y hora Perú) y registrar pagos con monto fijo automático. |
+| | `GET / POST` | `/api/v1/tesoreria/pagos` | Listar historial y registrar pagos con monto fijo automático y boleta. |
 | | `DELETE` | `/api/v1/tesoreria/pagos/{id_pago}` | Anular/eliminar un pago. |
 | **`rt_secretaria.py`** | `GET / POST / DELETE` | `/api/v1/secretaria/documentos` | Gestionar catálogo de documentos requisito. |
 | | `POST` | `/api/v1/secretaria/expedientes` | Registrar o actualizar estado de documento. |
@@ -344,17 +358,26 @@ git commit -m "Descripción del cambio"
 git push origin main
 ```
 
-### Compilación de la APK (Flutter)
-Desde la carpeta del proyecto móvil (`erp_movil_catequesis`):
+### Compilación de las APKs (Flutter)
+
+**1. App de Control y Escáner QR (`erp_movil_catequesis`):**
 ```powershell
 flutter analyze
 flutter build apk --release
 ```
-El instalador generado queda en `build/app/outputs/flutter-apk/app-release.apk`.
+
+**2. App Portal del Catequizando (`portal_catequizandos`):**
+```powershell
+flutter pub get
+dart run flutter_launcher_icons
+flutter build apk --release
+```
+
+En ambos proyectos, el instalador generado se ubica en `build/app/outputs/flutter-apk/app-release.apk`.
 
 ### Recomendaciones Operativas
 - Realizar un **Backup Técnico (`.json`)** semanal desde `💾 Respaldo y Restauración` y guardarlo en almacenamiento externo.
-- Verificar periódicamente en `cron-job.org` que el historial de `/api/v1/health` mantenga respuestas `200 OK` en horario operativo.
+- Antes de iniciar una jornada de registro masivo (catequesis o misa), abrir `/api/v1/health` o iniciar sesión en el Dashboard 1 minuto antes para despertar la instancia de Render y evitar demoras en el primer escaneo.
 - Generar los **Códigos de Servicio APK** unos minutos antes de cada sesión indicando siempre el **Tema/Misa**, el **Colegio** y la **hora límite de tardanza**.
 - En Tesorería, verificar siempre que el **Código de Boleta Física** coincida con el talonario antes de guardar el pago.
 - Usar el botón **🔄 Actualizar datos** en el Sidebar del Dashboard si se requiere visualizar al instante registros recién escaneados en puerta sin esperar el ciclo de caché de 45 segundos.

@@ -1,7 +1,12 @@
 import pandas as pd
-import requests
 import streamlit as st
-from utils.api import API_URL, api_get, COLEGIOS_PARROQUIA, GRUPOS_OPCIONES
+from utils.api import (
+    api_delete,
+    api_get,
+    api_post,
+    COLEGIOS_PARROQUIA,
+    GRUPOS_OPCIONES,
+)
 from utils.estilos import mostrar_encabezado_modulo, selector_con_buscador
 from utils.reportes import mostrar_botones_exportacion
 
@@ -29,8 +34,8 @@ def mostrar_tesoreria():
                 if not nombre_conc:
                     st.warning("Ingresa el nombre del concepto.")
                 else:
-                    r = requests.post(
-                        f"{API_URL}/api/v1/tesoreria/conceptos",
+                    r = api_post(
+                        "/api/v1/tesoreria/conceptos",
                         json={"nombre_conc": nombre_conc.strip(), "monto_base": monto_base},
                         timeout=15
                     )
@@ -80,8 +85,8 @@ def mostrar_tesoreria():
                             st.warning("Ingresa el código de la boleta física.")
                         else:
                             conc_obj = opciones_c[concepto_key]
-                            resp_p = requests.post(
-                                f"{API_URL}/api/v1/tesoreria/pagos",
+                            resp_p = api_post(
+                                "/api/v1/tesoreria/pagos",
                                 json={
                                     "dni_catequizando": dni_pago_sel,
                                     "id_concepto": conc_obj["id_concepto"],
@@ -144,8 +149,8 @@ def mostrar_tesoreria():
                         placeholder="Buscar por DNI, alumno, concepto, boleta o ID..."
                     )
                     if id_pago_sel and st.button("Anular Pago Seleccionado", key="btn_del_pago"):
-                        r_del = requests.delete(
-                            f"{API_URL}/api/v1/tesoreria/pagos/{id_pago_sel}",
+                        r_del = api_delete(
+                            f"/api/v1/tesoreria/pagos/{id_pago_sel}",
                             timeout=15
                         )
                         if r_del.status_code == 200:

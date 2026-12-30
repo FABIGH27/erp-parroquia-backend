@@ -5,9 +5,9 @@ from sqlalchemy.orm import Session
 import models
 import schemas
 from database import get_db
-from routers.rt_deps import obtener_anio_activo
+from routers.rt_deps import obtener_anio_activo, obtener_usuario_actual
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(obtener_usuario_actual)])
 
 
 @router.post("/api/v1/secretaria/documentos", tags=["Secretaría"])

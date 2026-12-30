@@ -6,13 +6,22 @@ from sqlalchemy.orm import Session
 import models
 import schemas
 from database import get_db
-from routers.rt_deps import _a_hora_peru, obtener_anio_activo
+from routers.rt_deps import (
+    _a_hora_peru,
+    obtener_anio_activo,
+    obtener_usuario_actual,
+    requerir_admin,
+)
 
 router = APIRouter()
 
 
 @router.post("/api/v1/catequizandos", tags=["Gestión de Catequizandos"])
-def crear_catequizando(datos: schemas.CatequizandoCreate, db: Session = Depends(get_db)):
+def crear_catequizando(
+    datos: schemas.CatequizandoCreate,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(obtener_usuario_actual),
+):
     anio_actual = obtener_anio_activo(db)
     dni_limpio = datos.dni.strip()
 
@@ -50,7 +59,11 @@ def crear_catequizando(datos: schemas.CatequizandoCreate, db: Session = Depends(
 
 
 @router.get("/api/v1/catequizandos", tags=["Gestión de Catequizandos"])
-def listar_catequizandos(anio: int | None = None, db: Session = Depends(get_db)):
+def listar_catequizandos(
+    anio: int | None = None,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(obtener_usuario_actual),
+):
     anio_obj = anio or obtener_anio_activo(db)
 
     jovenes = db.query(models.Catequizando).filter(
@@ -101,7 +114,12 @@ def listar_catequizandos(anio: int | None = None, db: Session = Depends(get_db))
 
 
 @router.put("/api/v1/catequizandos/{id_cateq}", tags=["Gestión de Catequizandos"])
-def editar_catequizando(id_cateq: int, datos: schemas.CatequizandoUpdate, db: Session = Depends(get_db)):
+def editar_catequizando(
+    id_cateq: int,
+    datos: schemas.CatequizandoUpdate,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(obtener_usuario_actual),
+):
     alumno = db.query(models.Catequizando).filter(models.Catequizando.id_cateq == id_cateq).first()
     if not alumno:
         raise HTTPException(status_code=404, detail="Catequizando no encontrado.")
@@ -133,7 +151,11 @@ def editar_catequizando(id_cateq: int, datos: schemas.CatequizandoUpdate, db: Se
 
 
 @router.delete("/api/v1/catequizandos/{id_cateq}", tags=["Gestión de Catequizandos"])
-def eliminar_catequizando(id_cateq: int, db: Session = Depends(get_db)):
+def eliminar_catequizando(
+    id_cateq: int,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(obtener_usuario_actual),
+):
     alumno = db.query(models.Catequizando).filter(models.Catequizando.id_cateq == id_cateq).first()
     if not alumno:
         raise HTTPException(status_code=404, detail="Catequizando no encontrado.")
@@ -150,7 +172,11 @@ def eliminar_catequizando(id_cateq: int, db: Session = Depends(get_db)):
 
 
 @router.get("/api/v1/catequizandos/{id_cateq}/ficha-completa", tags=["Gestión de Catequizandos"])
-def obtener_ficha_completa(id_cateq: int, db: Session = Depends(get_db)):
+def obtener_ficha_completa(
+    id_cateq: int,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(obtener_usuario_actual),
+):
     alumno = db.query(models.Catequizando).filter(models.Catequizando.id_cateq == id_cateq).first()
     if not alumno:
         raise HTTPException(status_code=404, detail="Catequizando no encontrado.")
@@ -286,7 +312,8 @@ def obtener_ficha_completa(id_cateq: int, db: Session = Depends(get_db)):
 @router.put("/api/v1/admin/catequizandos/asignar-masivo", tags=["Gestión de Catequizandos"])
 def asignar_grupos_y_salones_masivo(
     items: List[schemas.AsignacionMasivaItem],
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_admin),
 ):
     actualizados = 0
     for item in items:
@@ -304,7 +331,11 @@ def asignar_grupos_y_salones_masivo(
 
 
 @router.post("/api/v1/admin/importar/catequizandos", tags=["Gestión de Catequizandos"])
-def importar_catequizandos_masivo(lista: List[schemas.CatequizandoCreate], db: Session = Depends(get_db)):
+def importar_catequizandos_masivo(
+    lista: List[schemas.CatequizandoCreate],
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_admin),
+):
     anio_actual = obtener_anio_activo(db)
     creados = 0
     omitidos = 0
@@ -341,6 +372,7 @@ def importar_catequizandos_masivo(lista: List[schemas.CatequizandoCreate], db: S
     db.commit()
     return {"mensaje": "Importación finalizada", "creados": creados, "omitidos": omitidos}
 
+
 @router.get("/api/v1/portal/consulta/{dni}", tags=["Portal del Catequizando"])
 def consultar_ficha_por_dni(dni: str, db: Session = Depends(get_db)):
     dni_limpio = dni.strip()
@@ -360,5 +392,7 @@ def consultar_ficha_por_dni(dni: str, db: Session = Depends(get_db)):
         )
 
     ficha = obtener_ficha_completa(alumno.id_cateq, db)
+    for campo_privado in ("Celular Joven", "Apoderado 1", "Apoderado 2"):
+        ficha["datos"].pop(campo_privado, None)
     ficha["anio_ciclo"] = anio_actual
     return ficha

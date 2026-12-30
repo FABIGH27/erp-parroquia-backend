@@ -8,7 +8,13 @@ import models
 import schemas
 import security
 from database import get_db
-from routers.rt_deps import PERU_TZ, _a_hora_peru, obtener_anio_activo
+from routers.rt_deps import (
+    PERU_TZ,
+    _a_hora_peru,
+    obtener_anio_activo,
+    obtener_usuario_actual,
+    requerir_admin,
+)
 
 router = APIRouter()
 
@@ -57,7 +63,11 @@ def health_check():
 
 
 @router.post("/api/v1/asistencia", tags=["Logística y Escáner QR"])
-def registrar_asistencia(request: schemas.AsistenciaQRRequest, db: Session = Depends(get_db)):
+def registrar_asistencia(
+    request: schemas.AsistenciaQRRequest,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(obtener_usuario_actual),
+):
     anio_actual = obtener_anio_activo(db)
     identificador = (request.qr_token or request.dni or "-").strip()
     metodo_final = "Manual" if request.metodo_registro.strip().lower() == "manual" else "QR"
@@ -295,7 +305,8 @@ def listar_asistencias(
     tipo: str | None = None,
     fecha: str | None = None,
     anio: int | None = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(obtener_usuario_actual),
 ):
     anio_obj = anio or obtener_anio_activo(db)
     query = (
@@ -350,7 +361,11 @@ def listar_asistencias(
 
 
 @router.delete("/api/v1/asistencias/{id_asis}", tags=["Logística y Escáner QR"])
-def eliminar_asistencia(id_asis: int, db: Session = Depends(get_db)):
+def eliminar_asistencia(
+    id_asis: int,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(obtener_usuario_actual),
+):
     asis = db.query(models.Asistencia).filter(models.Asistencia.id_asis == id_asis).first()
     if not asis:
         raise HTTPException(status_code=404, detail="Asistencia no encontrada.")
@@ -366,6 +381,7 @@ def listar_historial_escaneos(
     resultado: str | None = None,
     anio: int | None = None,
     db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_admin),
 ):
     anio_obj = anio or obtener_anio_activo(db)
     query = (
@@ -427,7 +443,11 @@ def listar_historial_escaneos(
 
 
 @router.post("/api/v1/admin/codigos-servicio", tags=["Móvil APK"])
-def crear_codigo_servicio(datos: schemas.CodigoServicioCreate, db: Session = Depends(get_db)):
+def crear_codigo_servicio(
+    datos: schemas.CodigoServicioCreate,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_admin),
+):
     horas = max(1, min(datos.duracion_horas, 4))
     codigo_gen = f"SRV-{secrets.token_hex(3).upper()}"
     expira = datetime.utcnow() + timedelta(hours=horas)
@@ -457,7 +477,11 @@ def crear_codigo_servicio(datos: schemas.CodigoServicioCreate, db: Session = Dep
 
 
 @router.get("/api/v1/admin/codigos-servicio", tags=["Móvil APK"])
-def listar_codigos_servicio(anio: int | None = None, db: Session = Depends(get_db)):
+def listar_codigos_servicio(
+    anio: int | None = None,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_admin),
+):
     anio_obj = anio or obtener_anio_activo(db)
     ahora = datetime.utcnow()
     codigos = (
@@ -489,7 +513,11 @@ def listar_codigos_servicio(anio: int | None = None, db: Session = Depends(get_d
 
 
 @router.put("/api/v1/admin/codigos-servicio/{id_codigo}/revocar", tags=["Móvil APK"])
-def revocar_codigo_servicio(id_codigo: int, db: Session = Depends(get_db)):
+def revocar_codigo_servicio(
+    id_codigo: int,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_admin),
+):
     c = db.query(models.CodigoServicio).filter(models.CodigoServicio.id_codigo == id_codigo).first()
     if not c:
         raise HTTPException(status_code=404, detail="Código no encontrado.")
@@ -507,24 +535,36 @@ def login_movil_con_codigo(req: schemas.LoginMovilRequest, db: Session = Depends
         raise HTTPException(status_code=401, detail="DNI no registrado o usuario inactivo.")
 
     pass_ok = False
-    if usuario.password_hash == req.password:
+    try:
+        pass_ok = security.verificar_password(req.password, usuario.password_hash)
+    except Exception:
+        pass_ok = False
+
+    # Migración automática: si aún existía una clave antigua en texto plano, se encripta a bcrypt
+    if not pass_ok and usuario.password_hash == req.password:
+        usuario.password_hash = security.obtener_hash_password(req.password)
+        db.commit()
         pass_ok = True
-    else:
-        try:
-            pass_ok = security.verificar_password(req.password, usuario.password_hash)
-        except Exception:
-            pass_ok = False
 
     if not pass_ok:
         raise HTTPException(status_code=401, detail="Contraseña incorrecta.")
 
     nombre_rol = usuario.rol.nombre_rol if usuario.rol else "Usuario"
-    es_admin = nombre_rol.strip().lower() in ["administrador", "admin"]
+    token = security.crear_token_acceso(data={
+        "sub": usuario.dni,
+        "id_rol": usuario.id_rol,
+        "id_usuario": usuario.id_usuario,
+        "rol": nombre_rol
+    })
+
+    es_admin = nombre_rol.strip().lower() in ["administrador", "admin", "coordinador"]
     codigo_limpio = (req.codigo_servicio or "").strip().upper()
 
     if es_admin and not codigo_limpio:
         return {
             "mensaje": "Turno de Administrador iniciado",
+            "access_token": token,
+            "token_type": "bearer",
             "id_usuario": usuario.id_usuario,
             "usuario": usuario.nombres,
             "rol": nombre_rol,
@@ -554,6 +594,8 @@ def login_movil_con_codigo(req: schemas.LoginMovilRequest, db: Session = Depends
 
     return {
         "mensaje": "Turno iniciado",
+        "access_token": token,
+        "token_type": "bearer",
         "id_usuario": usuario.id_usuario,
         "usuario": usuario.nombres,
         "rol": nombre_rol,
@@ -567,7 +609,11 @@ def login_movil_con_codigo(req: schemas.LoginMovilRequest, db: Session = Depends
 
 
 @router.get("/api/v1/movil/catequizandos/buscar", tags=["Móvil APK"])
-def buscar_catequizando_movil(q: str, db: Session = Depends(get_db)):
+def buscar_catequizando_movil(
+    q: str,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(obtener_usuario_actual),
+):
     anio_actual = obtener_anio_activo(db)
     termino = f"%{q.strip()}%"
     resultados = db.query(models.Catequizando).filter(
@@ -589,7 +635,10 @@ def buscar_catequizando_movil(q: str, db: Session = Depends(get_db)):
 
 
 @router.get("/api/v1/movil/padron-offline", tags=["Móvil APK"])
-def descargar_padron_offline(db: Session = Depends(get_db)):
+def descargar_padron_offline(
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(obtener_usuario_actual),
+):
     """
     Descarga ligera del directorio del año activo incluyendo alertas de bautismo,
     documentos obligatorios faltantes y deudas para validar sin internet.
@@ -662,11 +711,12 @@ def descargar_padron_offline(db: Session = Depends(get_db)):
 def registrar_asistencias_lote(
     items: List[schemas.AsistenciaQRRequest],
     db: Session = Depends(get_db),
+    _: models.Usuario = Depends(obtener_usuario_actual),
 ):
     """
     Sincroniza la cola offline en lote:
-    - En tabla asistencias: solo inserta registros válidos y SIN duplicados.
-    - En tabla historial_escaneos: guarda TODOS los intentos para auditoría.
+- En tabla asistencias: solo inserta registros válidos y SIN duplicados.
+- En tabla historial_escaneos: guarda TODOS los intentos para auditoría.
     """
     anio_actual = obtener_anio_activo(db)
     registrados = 0

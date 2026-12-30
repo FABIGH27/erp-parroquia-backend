@@ -20,12 +20,19 @@ from views.vista_admin import (
 
 aplicar_estilo_franciscano()
 
+
+def _auth_headers() -> dict:
+    token = st.session_state.get("access_token", "")
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
 # Estado de sesión global
 if "admin_logueado" not in st.session_state:
     st.session_state["admin_logueado"] = False
     st.session_state["admin_info"] = ""
     st.session_state["admin_rol"] = ""
     st.session_state["admin_id"] = 1
+    st.session_state["access_token"] = ""
 
 if "acceso_temporal" not in st.session_state:
     st.session_state["acceso_temporal"] = False
@@ -68,7 +75,9 @@ if not st.session_state["admin_logueado"]:
                         st.session_state["admin_info"] = f"{data['usuario']} ({data['rol']})"
                         st.session_state["admin_rol"] = data["rol"]
                         st.session_state["admin_id"] = data.get("id_usuario", 1)
+                        st.session_state["access_token"] = data.get("access_token", "")
                         st.session_state["acceso_temporal"] = False
+                        st.cache_data.clear()
                         st.rerun()
                     else:
                         st.error(resp.json().get("detail", "Credenciales inválidas."))
@@ -155,6 +164,7 @@ if rol_actual in ["administrador", "admin"]:
                 r_anio = requests.put(
                     f"{API_URL}/api/v1/admin/anio-activo",
                     json={"anio": int(nuevo_anio)},
+                    headers=_auth_headers(),
                     timeout=15,
                 )
                 if r_anio.status_code == 200:
@@ -209,6 +219,7 @@ if not es_admin:
                     r = requests.post(
                         f"{API_URL}/api/v1/admin/validar-clave-temporal",
                         json={"codigo": clave_ingresada},
+                        headers=_auth_headers(),
                         timeout=15
                     )
                     if r.status_code == 200:
@@ -228,9 +239,11 @@ if st.sidebar.button("🚪 Cerrar sesión", use_container_width=True):
     st.session_state["admin_logueado"] = False
     st.session_state["admin_info"] = ""
     st.session_state["admin_rol"] = ""
+    st.session_state["access_token"] = ""
     st.session_state["acceso_temporal"] = False
     st.session_state.pop("anio_seleccionado", None)
     st.session_state.pop("anio_activo", None)
+    st.cache_data.clear()
     st.rerun()
 
 # =========================================================

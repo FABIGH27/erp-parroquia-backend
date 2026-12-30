@@ -10,14 +10,20 @@ def ahora_peru() -> datetime:
     return datetime.now(PERU_TZ)
 
 
+def auth_headers() -> dict:
+    token = st.session_state.get("access_token", "")
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
 @st.cache_resource
 def get_http_session():
     return requests.Session()
 
 
 @st.cache_data(ttl=45, show_spinner=False)
-def _api_get_cached(ruta: str, params=None):
-    r = get_http_session().get(f"{API_URL}{ruta}", params=params, timeout=30)
+def _api_get_cached(ruta: str, params=None, token: str = ""):
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    r = get_http_session().get(f"{API_URL}{ruta}", params=params, headers=headers, timeout=30)
     r.raise_for_status()
     return r.json()
 
@@ -29,9 +35,39 @@ def api_get(ruta: str, params=None):
             anio_sel = st.session_state.get("anio_seleccionado")
             if anio_sel is not None:
                 params_final["anio"] = anio_sel
-        return _api_get_cached(ruta, params_final or None)
+        token = st.session_state.get("access_token", "")
+        return _api_get_cached(ruta, params_final or None, token)
     except Exception:
         return None
+
+
+def api_post(ruta: str, json=None, params=None, timeout: int = 30):
+    return get_http_session().post(
+        f"{API_URL}{ruta}",
+        json=json,
+        params=params,
+        headers=auth_headers(),
+        timeout=timeout,
+    )
+
+
+def api_put(ruta: str, json=None, params=None, timeout: int = 30):
+    return get_http_session().put(
+        f"{API_URL}{ruta}",
+        json=json,
+        params=params,
+        headers=auth_headers(),
+        timeout=timeout,
+    )
+
+
+def api_delete(ruta: str, params=None, timeout: int = 30):
+    return get_http_session().delete(
+        f"{API_URL}{ruta}",
+        params=params,
+        headers=auth_headers(),
+        timeout=timeout,
+    )
 
 
 COLEGIOS_PARROQUIA = [
