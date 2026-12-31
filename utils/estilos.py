@@ -1,5 +1,7 @@
-import os
 import base64
+import html
+import os
+import unicodedata
 import streamlit as st
 
 
@@ -13,9 +15,17 @@ def _img_b64(ruta: str) -> str:
             ext_low = ext_a.lower()
             if base_a.lower() == nombre_base and ext_low in [".jpg", ".jpeg", ".png", ".webp"]:
                 mime = "image/png" if ext_low == ".png" else ("image/webp" if ext_low == ".webp" else "image/jpeg")
-                with open(os.path.join(carpeta, archivo), "rb") as f:
-                    return f"data:{mime};base64,{base64.b64encode(f.read()).decode()}"
+                try:
+                    with open(os.path.join(carpeta, archivo), "rb") as f:
+                        return f"data:{mime};base64,{base64.b64encode(f.read()).decode()}"
+                except OSError:
+                    return ""
     return ""
+
+
+def _normalizar_texto_busqueda(texto: str) -> str:
+    limpio = unicodedata.normalize("NFKD", str(texto or "").lower())
+    return "".join(ch for ch in limpio if not unicodedata.combining(ch))
 
 
 def mostrar_encabezado_modulo(titulo: str, subtitulo: str, ruta_icono: str):
@@ -26,15 +36,17 @@ def mostrar_encabezado_modulo(titulo: str, subtitulo: str, ruta_icono: str):
         f'border:2px solid #EADFD3; box-shadow:0 3px 8px rgba(46,32,24,0.12);" />'
         if uri else ""
     )
-    html = (
+    titulo_seguro = html.escape(str(titulo or ""))
+    subtitulo_seguro = html.escape(str(subtitulo or ""))
+    bloque_html = (
         f'<div style="display:flex; align-items:center; gap:16px; margin-bottom:14px;">'
         f'{icono_html}'
         f'<div>'
-        f'<h1 style="margin:0; font-size:2rem; color:#2E2018; line-height:1.15;">{titulo}</h1>'
-        f'<p style="margin:4px 0 0 0; color:#7A5C48; font-size:0.95rem;">{subtitulo}</p>'
+        f'<h1 style="margin:0; font-size:2rem; color:#2E2018; line-height:1.15;">{titulo_seguro}</h1>'
+        f'<p style="margin:4px 0 0 0; color:#7A5C48; font-size:0.95rem;">{subtitulo_seguro}</p>'
         f'</div></div>'
     )
-    st.markdown(html, unsafe_allow_html=True)
+    st.markdown(bloque_html, unsafe_allow_html=True)
 
 
 def aplicar_estilo_franciscano():
@@ -237,14 +249,24 @@ def aplicar_estilo_franciscano():
     """, unsafe_allow_html=True)
 
 
-def selector_con_buscador(etiqueta: str, opciones_dict: dict, key_prefix: str, placeholder: str = "Buscar por DNI, nombre o ID..."):
+def selector_con_buscador(
+    etiqueta: str,
+    opciones_dict: dict,
+    key_prefix: str,
+    placeholder: str = "Buscar por DNI, nombre o ID...",
+):
     filtro = st.text_input(
         f"🔍 Filtrar {etiqueta.lower()}",
         placeholder=placeholder,
-        key=f"busq_{key_prefix}"
+        key=f"busq_{key_prefix}",
     )
-    if filtro:
-        filtradas = {k: v for k, v in opciones_dict.items() if filtro.lower() in k.lower()}
+    terminos = _normalizar_texto_busqueda(filtro).split()
+    if terminos:
+        filtradas = {
+            k: v
+            for k, v in opciones_dict.items()
+            if all(t in _normalizar_texto_busqueda(k) for t in terminos)
+        }
     else:
         filtradas = opciones_dict
 
@@ -255,6 +277,6 @@ def selector_con_buscador(etiqueta: str, opciones_dict: dict, key_prefix: str, p
     seleccion = st.selectbox(
         f"{etiqueta} ({len(filtradas)} encontrados):",
         list(filtradas.keys()),
-        key=f"sel_{key_prefix}"
+        key=f"sel_{key_prefix}",
     )
     return filtradas[seleccion]
