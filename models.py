@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -15,6 +15,10 @@ from sqlalchemy import (
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from database import Base
+
+
+def _ahora_utc_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class Rol(Base):
@@ -66,6 +70,15 @@ class Catequizando(Base):
 
 class Asistencia(Base):
     __tablename__ = "asistencias"
+    __table_args__ = (
+        UniqueConstraint(
+            "id_cateq",
+            "anio_ciclo",
+            "tipo_asistencia",
+            "detalle_evento",
+            name="uq_asistencia_evento",
+        ),
+    )
 
     id_asis = Column(Integer, primary_key=True, autoincrement=True)
     id_cateq = Column(Integer, ForeignKey("catequizandos.id_cateq", ondelete="CASCADE"), nullable=False)
@@ -93,6 +106,14 @@ class ConceptoPago(Base):
 
 class Pago(Base):
     __tablename__ = "pagos"
+    __table_args__ = (
+        UniqueConstraint(
+            "id_cateq",
+            "id_concepto",
+            "anio_ciclo",
+            name="uq_pago_concepto_promocion",
+        ),
+    )
 
     id_pago = Column(BigInteger, primary_key=True, autoincrement=True)
     id_cateq = Column(Integer, ForeignKey("catequizandos.id_cateq", ondelete="RESTRICT"), nullable=False)
@@ -153,7 +174,7 @@ class CodigoServicio(Base):
     tipo_asistencia = Column(String(50), nullable=False)
     detalle_evento = Column(String(100), nullable=True)
     hora_limite_tardanza = Column(String(5), nullable=True)  # Formato "HH:MM" hora Perú, ej: "15:15"
-    creado_en = Column(DateTime, default=datetime.utcnow)
+    creado_en = Column(DateTime, default=_ahora_utc_naive)
     expira_en = Column(DateTime, nullable=False)
     activo = Column(Boolean, default=True)
     colegio_permitido = Column(String(60), default="Todos")  # "Todos" o un colegio específico
@@ -171,11 +192,11 @@ class HistorialEscaneo(Base):
     colegio_alumno = Column(String(60), nullable=True)
     tipo_asistencia = Column(String(40), nullable=True)
     detalle_evento = Column(String(60), nullable=True)
-    resultado = Column(String(30), nullable=False)  # Registrado, Tardanza, Duplicado, Bloqueado - Colegio, No encontrado, Codigo invalido
+    resultado = Column(String(30), nullable=False)  # Presente, Tardanza, Duplicado, Bloqueado - Colegio, No encontrado, Código inválido
     motivo = Column(String(200), nullable=True)
     metodo_registro = Column(String(20), default="QR")
     fue_offline = Column(Boolean, default=False)
-    fecha_hora = Column(DateTime, default=datetime.utcnow)
+    fecha_hora = Column(DateTime, default=_ahora_utc_naive)
     anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
 
 

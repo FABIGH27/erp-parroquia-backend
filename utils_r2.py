@@ -16,7 +16,7 @@ import models
 logger = logging.getLogger(__name__)
 
 # Protección contra decompression bombs en Render Free (512 MB RAM)
-Image.MAX_IMAGE_PIXELS = 40_000_000
+Image.MAX_IMAGE_PIXELS = 25_000_000
 
 MAX_ARCHIVO_BYTES = 5 * 1024 * 1024  # 5 MB de entrada
 BYTES_POR_GB_DECIMAL = 1_000_000_000  # Base decimal conservadora (8 GB = ~7.45 GiB)
@@ -103,11 +103,12 @@ def _obtener_cliente_y_bucket():
     if not cfg["bucket"]:
         faltantes.append("R2_BUCKET_NAME")
     if faltantes:
+        logger.error("Variables R2 faltantes en el entorno: %s", ", ".join(faltantes))
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=(
-                "Cloudflare R2 aún no está configurado en el servidor. "
-                f"Faltan variables de entorno: {', '.join(faltantes)}."
+                "El almacenamiento privado (Cloudflare R2) no está configurado en el servidor. "
+                "Avisa al administrador para revisar las variables de entorno."
             ),
         )
 
@@ -121,6 +122,9 @@ def _obtener_cliente_y_bucket():
             region_name="auto",
             config=Config(
                 signature_version="s3v4",
+                connect_timeout=10,
+                read_timeout=30,
+                retries={"max_attempts": 2},
                 request_checksum_calculation="when_required",
                 response_checksum_validation="when_required",
             ),
@@ -342,13 +346,13 @@ def subir_objeto_r2(key: str, contenido: bytes, content_type: str):
         logger.exception("Error subiendo archivo a R2 (%s): %s", key, codigo)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"No se pudo subir el archivo a R2 ({codigo}). Revisa variables R2_* en Render.",
+            detail="No se pudo guardar el archivo en el almacenamiento privado. Intenta nuevamente en unos segundos o avisa al administrador.",
         ) from e
     except BotoCoreError as e:
         logger.exception("Error de conexión con R2 (%s)", key)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="No se pudo conectar con Cloudflare R2. Verifica R2_ACCOUNT_ID en Render.",
+            detail="No se pudo conectar con el almacenamiento privado. Intenta nuevamente en unos segundos.",
         ) from e
 
 
@@ -383,13 +387,13 @@ def generar_url_firmada_lectura(
         logger.exception("Error generando URL firmada R2 (%s): %s", key, codigo)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"No se pudo generar el enlace temporal en R2 ({codigo}).",
+            detail="No se pudo generar el enlace temporal para ver el archivo. Intenta nuevamente o avisa al administrador.",
         ) from e
     except BotoCoreError as e:
         logger.exception("Error de conexión generando URL firmada R2 (%s)", key)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="No se pudo conectar con Cloudflare R2 para generar el enlace.",
+            detail="No se pudo conectar con el almacenamiento privado para generar el enlace.",
         ) from e
 
     return url, ttl
