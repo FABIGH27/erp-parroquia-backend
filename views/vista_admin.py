@@ -48,9 +48,25 @@ ROLES_COORDINADOR_OPCIONES = [
     "Tesorero",
 ]
 
+DNI_CUENTA_SISTEMA = "00000001"
+
+
+def _mostrar_flash(clave: str):
+    flash = st.session_state.pop(clave, None)
+    if flash:
+        nivel, texto = flash
+        if nivel == "success":
+            st.success(texto)
+        elif nivel == "warning":
+            st.warning(texto)
+        else:
+            st.error(texto)
+
 
 def mostrar_accesos_temporales():
     st.title("🔐 Accesos Temporales y Turnos APK")
+    _mostrar_flash("flash_accesos")
+
     puede_ed = puede_escribir("accesos")
     anio_activo = st.session_state.get("anio_activo", 2026)
     anio_sel = st.session_state.get("anio_seleccionado", anio_activo)
@@ -126,7 +142,7 @@ def mostrar_accesos_temporales():
                     st.session_state["ultimo_codigo_srv"] = r_srv.json()
                     st.rerun()
                 else:
-                    st.error(f"Error ({r_srv.status_code}): {extraer_error_api(r_srv)}")
+                    st.error(extraer_error_api(r_srv, "No se pudo generar el código de servicio."))
 
         st.divider()
         st.subheader(f"Códigos de Servicio Recientes (Promoción {anio_sel})")
@@ -158,14 +174,17 @@ def mostrar_accesos_temporales():
                         )
                         if r_rev.status_code == 200:
                             st.session_state.pop("ultimo_codigo_srv", None)
-                            st.success("Código revocado. Cualquier celular usándolo será expulsado al intentar escanear.")
+                            st.session_state["flash_accesos"] = (
+                                "success",
+                                "Código revocado. Cualquier celular usándolo será expulsado al intentar escanear.",
+                            )
                             st.rerun()
                         else:
-                            st.error(f"No se pudo revocar ({r_rev.status_code}): {extraer_error_api(r_rev)}")
+                            st.error(extraer_error_api(r_rev, "No se pudo revocar el código de servicio."))
             else:
                 st.info(f"Aún no hay códigos de servicio generados en la promoción {anio_sel}.")
         else:
-            st.error(f"Error al cargar códigos ({resp_srv.status_code}): {extraer_error_api(resp_srv)}")
+            st.error(extraer_error_api(resp_srv, "No se pudieron cargar los códigos de servicio."))
 
     # --- PESTAÑA 2: CLAVES TEMPORALES PARA EL DASHBOARD WEB ---
     with tab_web:
@@ -229,7 +248,7 @@ def mostrar_accesos_temporales():
                             st.session_state["ultima_clave_tmp"] = r.json()
                             st.rerun()
                         else:
-                            st.error(f"Error ({r.status_code}): {extraer_error_api(r)}")
+                            st.error(extraer_error_api(r, "No se pudo generar la clave temporal."))
 
         st.divider()
         st.subheader("Claves Registradas")
@@ -261,18 +280,20 @@ def mostrar_accesos_temporales():
                         )
                         if r_rev.status_code == 200:
                             st.session_state.pop("ultima_clave_tmp", None)
-                            st.success("Clave revocada.")
+                            st.session_state["flash_accesos"] = ("success", "Clave temporal revocada.")
                             st.rerun()
                         else:
-                            st.error(f"No se pudo revocar ({r_rev.status_code}): {extraer_error_api(r_rev)}")
+                            st.error(extraer_error_api(r_rev, "No se pudo revocar la clave temporal."))
             else:
                 st.info("No hay claves temporales generadas aún.")
         else:
-            st.error(f"Error al cargar claves ({resp_claves.status_code}): {extraer_error_api(resp_claves)}")
+            st.error(extraer_error_api(resp_claves, "No se pudieron cargar las claves temporales."))
 
 
 def mostrar_gestion_usuarios():
     st.title("👤 Gestión de Usuarios del Sistema")
+    _mostrar_flash("flash_usuarios")
+
     super_admin = es_super_admin()
     puede_ed = puede_escribir("usuarios")
     puede_del = puede_eliminar("usuarios")
@@ -285,15 +306,16 @@ def mostrar_gestion_usuarios():
         st.caption("Como **Coordinador**, puedes crear y gestionar cuentas operativas (Vocal, Catequista, Secretario y Tesorero). Las cuentas de Administrador y Coordinador solo las gestiona el Administrador principal.")
 
     if puede_ed:
+        form_ver = st.session_state.get("usr_form_ver", 0)
         with st.expander("➕ Crear Nuevo Usuario", expanded=True):
-            with st.form("form_nuevo_usuario", clear_on_submit=True):
+            with st.form(f"form_nuevo_usuario_{form_ver}", clear_on_submit=False):
                 c1, c2 = st.columns(2)
-                dni_u = c1.text_input("DNI (8 dígitos)", max_chars=8, key="usr_dni")
-                nombre_u = c2.text_input("Nombre Completo", key="usr_nombre")
+                dni_u = c1.text_input("DNI (8 dígitos)", max_chars=8, key=f"usr_dni_{form_ver}")
+                nombre_u = c2.text_input("Nombre Completo", key=f"usr_nombre_{form_ver}")
 
                 c3, c4 = st.columns(2)
-                pass_u = c3.text_input("Contraseña (mín. 6 caracteres)", type="password", key="usr_pass")
-                rol_u = c4.selectbox("Rol asignado", roles_asignables, key="usr_rol")
+                pass_u = c3.text_input("Contraseña (mín. 6 caracteres)", type="password", key=f"usr_pass_{form_ver}")
+                rol_u = c4.selectbox("Rol asignado", roles_asignables, key=f"usr_rol_{form_ver}")
 
                 if st.form_submit_button("Crear Usuario", type="primary"):
                     dni_limpio = dni_u.strip()
@@ -315,16 +337,20 @@ def mostrar_gestion_usuarios():
                             timeout=15,
                         )
                         if r.status_code in [200, 201]:
-                            st.success(f"Usuario **{nombre_u.strip()}** ({rol_u}) creado correctamente.")
+                            st.session_state["usr_form_ver"] = form_ver + 1
+                            st.session_state["flash_usuarios"] = (
+                                "success",
+                                f"Usuario **{nombre_u.strip()}** ({rol_u}) creado correctamente.",
+                            )
                             st.rerun()
                         else:
-                            st.error(f"Error ({r.status_code}): {extraer_error_api(r)}")
+                            st.error(extraer_error_api(r, "No se pudo crear el usuario."))
 
     st.divider()
     st.subheader("Usuarios Registrados")
     resp_u = api_get_raw("/api/v1/admin/usuarios", timeout=15)
     if resp_u.status_code != 200:
-        st.error(f"Error al cargar usuarios ({resp_u.status_code}): {extraer_error_api(resp_u)}")
+        st.error(extraer_error_api(resp_u, "No se pudo cargar la lista de usuarios."))
         return
 
     usuarios = resp_u.json()
@@ -337,10 +363,11 @@ def mostrar_gestion_usuarios():
     if not puede_ed and not puede_del:
         return
 
-    # Coordinador solo puede gestionar cuentas de nivel 3 a 5
+    # Coordinador solo puede gestionar cuentas de nivel 3 a 5; nunca se edita la cuenta interna del sistema
     gestionables = [
         u for u in usuarios
-        if super_admin or int(u.get("Nivel", 99)) >= 3
+        if str(u.get("DNI", "")).strip() != DNI_CUENTA_SISTEMA
+        and (super_admin or int(u.get("Nivel", 99)) >= 3)
     ]
     if not gestionables:
         st.info("No hay cuentas operativas disponibles para gestionar con tu rol.")
@@ -379,29 +406,29 @@ def mostrar_gestion_usuarios():
             st.caption("Desactivar bloquea al instante su acceso al Dashboard y a la APK, preservando todo su historial en asistencias, pagos y expedientes.")
             if es_mi_cuenta:
                 st.warning("No puedes desactivar tu propia cuenta.")
-            elif st.button("⏸️ Desactivar Cuenta", key="btn_toggle_estado_usr"):
+            elif st.button("⏸️ Desactivar Cuenta", key="btn_desactivar_usr"):
                 r_est = api_put(
                     f"/api/v1/admin/usuarios/{u_sel['ID']}/estado",
                     json={"activo": False},
                     timeout=15,
                 )
                 if r_est.status_code == 200:
-                    st.success("Usuario desactivado correctamente.")
+                    st.session_state["flash_usuarios"] = ("success", "Usuario desactivado correctamente.")
                     st.rerun()
                 else:
-                    st.error(f"Error ({r_est.status_code}): {extraer_error_api(r_est)}")
+                    st.error(extraer_error_api(r_est, "No se pudo desactivar el usuario."))
         else:
-            if st.button("▶️ Reactivar Cuenta", type="primary", key="btn_toggle_estado_usr"):
+            if st.button("▶️ Reactivar Cuenta", type="primary", key="btn_reactivar_usr"):
                 r_est = api_put(
                     f"/api/v1/admin/usuarios/{u_sel['ID']}/estado",
                     json={"activo": True},
                     timeout=15,
                 )
                 if r_est.status_code == 200:
-                    st.success("Usuario reactivado correctamente.")
+                    st.session_state["flash_usuarios"] = ("success", "Usuario reactivado correctamente.")
                     st.rerun()
                 else:
-                    st.error(f"Error ({r_est.status_code}): {extraer_error_api(r_est)}")
+                    st.error(extraer_error_api(r_est, "No se pudo reactivar el usuario."))
 
     with tabs[1]:
         rol_actual_u = u_sel.get("Rol", "")
@@ -421,10 +448,10 @@ def mostrar_gestion_usuarios():
                 timeout=15,
             )
             if r_rol.status_code == 200:
-                st.success(f"Rol actualizado a **{nuevo_rol}**.")
+                st.session_state["flash_usuarios"] = ("success", f"Rol actualizado a **{nuevo_rol}**.")
                 st.rerun()
             else:
-                st.error(f"Error ({r_rol.status_code}): {extraer_error_api(r_rol)}")
+                st.error(extraer_error_api(r_rol, "No se pudo actualizar el rol."))
 
     with tabs[2]:
         c_p1, c_p2 = st.columns(2)
@@ -444,7 +471,7 @@ def mostrar_gestion_usuarios():
                 if r_pw.status_code == 200:
                     st.success("Contraseña actualizada correctamente.")
                 else:
-                    st.error(f"Error ({r_pw.status_code}): {extraer_error_api(r_pw)}")
+                    st.error(extraer_error_api(r_pw, "No se pudo actualizar la contraseña."))
 
     if puede_del:
         with tabs[3]:
@@ -457,15 +484,15 @@ def mostrar_gestion_usuarios():
             else:
                 conf_del = st.checkbox(
                     f"Confirmo que deseo eliminar definitivamente a **{u_sel['Nombre']}**.",
-                    key="chk_conf_del_usr",
+                    key=f"chk_conf_del_usr_{u_sel['ID']}",
                 )
                 if conf_del and st.button("🗑️ Eliminar Usuario Definitivamente", key="btn_del_usr"):
                     r_del = api_delete(f"/api/v1/admin/usuarios/{u_sel['ID']}", timeout=15)
                     if r_del.status_code == 200:
-                        st.success("Usuario eliminado.")
+                        st.session_state["flash_usuarios"] = ("success", "Usuario eliminado.")
                         st.rerun()
                     else:
-                        st.error(f"No se pudo eliminar ({r_del.status_code}): {extraer_error_api(r_del)}")
+                        st.error(extraer_error_api(r_del, "No se pudo eliminar el usuario."))
 
 
 def mostrar_respaldo():
@@ -487,11 +514,11 @@ def mostrar_respaldo():
     with tab_bk:
         st.subheader("Generar Respaldo Completo")
         st.write(
-            "- **Backup Técnico (`.json`):** Permite restaurar las 8 tablas principales de todas las promociones (`roles`, `usuarios`, `catequizandos`, `conceptos_pago`, `documentos_requisito`, `asistencias`, `pagos` y `expedientes`).\n"
+            "- **Backup Técnico (`.json`):** Permite restaurar las 9 tablas principales de todas las promociones (`configuracion_sistema`, `roles`, `usuarios`, `catequizandos`, `conceptos_pago`, `documentos_requisito`, `asistencias`, `pagos` y `expedientes`).\n"
             "- **Respaldo Legible (`.xlsx`):** Archivo Excel con esas tablas en pestañas separadas para archivo local (omite `password_hash` y conserva `dni`/celulares como texto)."
         )
         st.caption(
-            "Nota: las tablas operativas temporales (`claves_temporales`, `codigos_servicio`, `historial_escaneos` y `configuracion_sistema`) "
+            "Nota: las tablas operativas temporales (`claves_temporales`, `codigos_servicio` y `historial_escaneos`) "
             "no se incluyen en el archivo `.json` de restauración. El `.json` guarda solo metadatos/claves de Cloudflare R2 (no las imágenes ni PDFs binarios); resguárdalo en una carpeta privada porque incluye `password_hash`."
         )
 
@@ -509,7 +536,7 @@ def mostrar_respaldo():
                     for tabla in [
                         "catequizandos", "asistencias", "pagos",
                         "expedientes", "conceptos_pago", "documentos_requisito",
-                        "usuarios", "roles",
+                        "usuarios", "roles", "configuracion_sistema",
                     ]:
                         df_t = pd.DataFrame(backup_data.get(tabla, []))
                         if tabla == "usuarios" and "password_hash" in df_t.columns:
@@ -551,7 +578,7 @@ def mostrar_respaldo():
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     )
             else:
-                st.error(f"Error al generar respaldo ({r_bk.status_code}): {extraer_error_api(r_bk)}")
+                st.error(extraer_error_api(r_bk, "No se pudo generar la copia de seguridad."))
 
     with tab_rest:
         st.subheader("Restaurar Base de Datos desde Archivo `.json`")
@@ -568,31 +595,37 @@ def mostrar_respaldo():
         if archivo_json is not None:
             try:
                 contenido = json.loads(archivo_json.read().decode("utf-8"))
-                st.info(
-                    f"**Fecha del respaldo (Perú):** {contenido.get('fecha_backup_peru') or contenido.get('fecha_backup', 'Desconocida')} | "
-                    f"**Catequizandos:** {len(contenido.get('catequizandos', []))} | "
-                    f"**Asistencias:** {len(contenido.get('asistencias', []))} | "
-                    f"**Pagos:** {len(contenido.get('pagos', []))}"
-                )
-                confirmar = st.checkbox(
-                    "Confirmo que deseo restaurar estos datos en la base de datos actual.",
-                    key="chk_conf_rest",
-                )
-                if confirmar and st.button("♻️ Iniciar Restauración", type="primary", key="btn_restaurar"):
-                    with st.spinner("Restaurando tablas en orden de dependencias..."):
-                        r_res = api_post(
-                            "/api/v1/admin/backup/restaurar",
-                            json=contenido,
-                            timeout=60,
-                        )
-                    if r_res.status_code == 200:
-                        st.cache_data.clear()
-                        st.success("¡Restauración completada!")
-                        st.json(r_res.json().get("registros_restaurados", {}))
-                    else:
-                        st.error(f"Error ({r_res.status_code}): {extraer_error_api(r_res)}")
-            except Exception as e:
-                st.error(f"Archivo JSON inválido: {e}")
+                if not isinstance(contenido, dict):
+                    st.error("El archivo JSON no tiene el formato esperado de respaldo.")
+                else:
+                    st.info(
+                        f"**Fecha del respaldo (Perú):** {contenido.get('fecha_backup_peru') or contenido.get('fecha_backup', 'Desconocida')} | "
+                        f"**Catequizandos:** {len(contenido.get('catequizandos', []))} | "
+                        f"**Asistencias:** {len(contenido.get('asistencias', []))} | "
+                        f"**Pagos:** {len(contenido.get('pagos', []))} | "
+                        f"**Config:** {len(contenido.get('configuracion_sistema', []))}"
+                    )
+                    confirmar = st.checkbox(
+                        "Confirmo que deseo restaurar estos datos en la base de datos actual.",
+                        key="chk_conf_rest",
+                    )
+                    if confirmar and st.button("♻️ Iniciar Restauración", type="primary", key="btn_restaurar"):
+                        with st.spinner("Restaurando tablas en orden de dependencias..."):
+                            r_res = api_post(
+                                "/api/v1/admin/backup/restaurar",
+                                json=contenido,
+                                timeout=120,
+                            )
+                        if r_res.status_code == 200:
+                            st.cache_data.clear()
+                            st.success("¡Restauración completada!")
+                            st.json(r_res.json().get("registros_restaurados", {}))
+                        else:
+                            st.error(extraer_error_api(r_res, "No se pudo completar la restauración."))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                st.error("El archivo seleccionado no es un JSON válido o tiene una codificación incompatible.")
+            except Exception:
+                st.error("No se pudo leer el archivo de respaldo.")
 
     with tab_imp:
         st.subheader(f"Importación Masiva de Catequizandos desde Excel (Promoción {anio_activo})")
@@ -659,12 +692,16 @@ def mostrar_respaldo():
                         payload = []
                         for _, row in df_imp.dropna(subset=["DNI", "Nombres", "Apellidos"]).iterrows():
                             dni_raw = str(row["DNI"]).strip().split(".")[0]
+                            nom_val = str(row["Nombres"]).strip()
+                            ape_val = str(row["Apellidos"]).strip()
+                            if not dni_raw or not nom_val or not ape_val:
+                                continue
                             dni_val = dni_raw.zfill(8) if dni_raw.isdigit() and 1 <= len(dni_raw) <= 8 else dni_raw
                             salon_val = _celda(row, "Salón") or _celda(row, "Salon")
                             payload.append({
                                 "dni": dni_val,
-                                "nombres": str(row["Nombres"]).strip(),
-                                "apellidos": str(row["Apellidos"]).strip(),
+                                "nombres": nom_val,
+                                "apellidos": ape_val,
                                 "colegio": _celda(row, "Colegio"),
                                 "estado_bautismo": _celda(row, "Bautismo", "Bautizado"),
                                 "celular_joven": _celda(row, "Celular Joven"),
@@ -693,6 +730,6 @@ def mostrar_respaldo():
                                     f"**{res['omitidos']}** omitidos (duplicados o DNI inválido)."
                                 )
                             else:
-                                st.error(f"Error ({r_imp.status_code}): {extraer_error_api(r_imp)}")
-            except Exception as e:
-                st.error(f"No se pudo leer el archivo Excel: {e}")
+                                st.error(extraer_error_api(r_imp, "No se pudo completar la importación."))
+            except Exception:
+                st.error("No se pudo leer el archivo Excel. Verifica que sea un archivo .xlsx válido y no esté dañado o protegido con contraseña.")

@@ -16,12 +16,31 @@ from utils.estilos import mostrar_encabezado_modulo
 from utils.reportes import mostrar_botones_exportacion
 
 
+def _letra_inicial(apellido: str) -> str:
+    limpio = (apellido or "").strip().upper()
+    if not limpio:
+        return "A"
+    c = limpio[0]
+    reemplazos = {"Á": "A", "É": "E", "Í": "I", "Ó": "O", "Ú": "U", "Ü": "U", "Ñ": "N"}
+    return reemplazos.get(c, c)
+
+
 def mostrar_grupos():
     mostrar_encabezado_modulo(
         "Asignación de Grupos y Salones",
         "Organiza a los catequizandos por rangos de letras (A–Z) según su apellido o ajústalos manualmente.",
         "assets/paloma.jpg",
     )
+
+    flash = st.session_state.pop("flash_grupos", None)
+    if flash:
+        nivel, texto = flash
+        if nivel == "success":
+            st.success(texto)
+        elif nivel == "warning":
+            st.warning(texto)
+        else:
+            st.error(texto)
 
     solo_lectura_hist = es_anio_historico()
     if solo_lectura_hist:
@@ -72,13 +91,6 @@ def mostrar_grupos():
 
     # --- PESTAÑA 1: POR RANGOS DE LETRAS (A-Z) ---
     with tab_az:
-        def _letra_inicial(apellido: str) -> str:
-            if not apellido:
-                return "A"
-            c = apellido.strip().upper()[0]
-            reemplazos = {"Á": "A", "É": "E", "Í": "I", "Ó": "O", "Ú": "U", "Ñ": "N"}
-            return reemplazos.get(c, c)
-
         c_modo, c_cant = st.columns(2)
         tipo_asig = c_modo.radio(
             "¿Qué deseas asignar?",
@@ -109,6 +121,10 @@ def mostrar_grupos():
 
         st.markdown("**Define el grupo/salón y el rango de letras (según la inicial del Apellido):**")
         rangos_config = []
+        rango_invalido = False
+        letras_usadas: set[str] = set()
+        hay_cruce = False
+
         for idx in range(cant_bloques):
             r1, r2, r3, r4 = st.columns([1.4, 1, 1, 1.4])
             etiq = r1.selectbox(
@@ -131,14 +147,35 @@ def mostrar_grupos():
                 key=f"az_fin_{cant_bloques}_{idx}",
             )
 
-            coinciden = [
-                a for a in alumnos_col
-                if l_ini <= _letra_inicial(a.get("Apellidos", "")) <= l_fin
-            ]
+            idx_ini = LETRAS_AZ.index(l_ini)
+            idx_fin = LETRAS_AZ.index(l_fin)
+            if idx_ini > idx_fin:
+                rango_invalido = True
+                coinciden = []
+            else:
+                letras_bloque = set(LETRAS_AZ[idx_ini : idx_fin + 1])
+                if letras_usadas & letras_bloque:
+                    hay_cruce = True
+                letras_usadas |= letras_bloque
+                coinciden = [
+                    a for a in alumnos_col
+                    if l_ini <= _letra_inicial(a.get("Apellidos", "")) <= l_fin
+                ]
+
             r4.metric("Jóvenes en rango", len(coinciden))
             rangos_config.append((etiq, l_ini, l_fin, coinciden))
 
-        if st.button("💾 Aplicar Asignación por Letras", type="primary", key="btn_aplicar_az"):
+        if rango_invalido:
+            st.warning("En uno de los bloques la letra 'Desde' es posterior a 'Hasta'. Ajusta el rango antes de aplicar.")
+        elif hay_cruce:
+            st.warning("Hay letras repetidas entre dos o más bloques. Ajústalos para que no se pisen entre sí.")
+
+        if st.button(
+            "💾 Aplicar Asignación por Letras",
+            type="primary",
+            key="btn_aplicar_az",
+            disabled=(rango_invalido or hay_cruce),
+        ):
             payload = []
             for etiq, _, _, lista_rango in rangos_config:
                 for a in lista_rango:
@@ -159,10 +196,13 @@ def mostrar_grupos():
                 )
                 if r_mas.status_code == 200:
                     st.cache_data.clear()
-                    st.success(r_mas.json().get("mensaje", "Asignación aplicada."))
+                    st.session_state["flash_grupos"] = (
+                        "success",
+                        r_mas.json().get("mensaje", "Asignación aplicada correctamente."),
+                    )
                     st.rerun()
                 else:
-                    st.error(f"Error ({r_mas.status_code}): {extraer_error_api(r_mas)}")
+                    st.error(extraer_error_api(r_mas, "No se pudo aplicar la asignación."))
 
     # --- PESTAÑA 2: AJUSTE MANUAL TIPO EXCEL ---
     with tab_manual:
@@ -180,6 +220,10 @@ def mostrar_grupos():
         )
 
         if st.button("💾 Guardar Cambios Manuales", type="primary", key="btn_guardar_gs_manual"):
+            orig_map = {
+                int(row["ID"]): (row["Grupo"], row["Salón"])
+                for _, row in df_ed.iterrows()
+            }
             payload_man = [
                 {
                     "id_cateq": int(row["ID"]),
@@ -187,15 +231,22 @@ def mostrar_grupos():
                     "salon": row["Salón"],
                 }
                 for _, row in df_editado.iterrows()
+                if orig_map.get(int(row["ID"])) != (row["Grupo"], row["Salón"])
             ]
-            r_man = api_put(
-                "/api/v1/admin/catequizandos/asignar-masivo",
-                json=payload_man,
-                timeout=30,
-            )
-            if r_man.status_code == 200:
-                st.cache_data.clear()
-                st.success(r_man.json().get("mensaje", "Cambios guardados."))
-                st.rerun()
+            if not payload_man:
+                st.info("No se detectaron cambios para guardar.")
             else:
-                st.error(f"Error ({r_man.status_code}): {extraer_error_api(r_man)}")
+                r_man = api_put(
+                    "/api/v1/admin/catequizandos/asignar-masivo",
+                    json=payload_man,
+                    timeout=30,
+                )
+                if r_man.status_code == 200:
+                    st.cache_data.clear()
+                    st.session_state["flash_grupos"] = (
+                        "success",
+                        r_man.json().get("mensaje", "Cambios guardados correctamente."),
+                    )
+                    st.rerun()
+                else:
+                    st.error(extraer_error_api(r_man, "No se pudieron guardar los cambios."))
