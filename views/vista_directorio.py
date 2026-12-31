@@ -37,6 +37,16 @@ def mostrar_directorio():
         "assets/san_francisco.jpg",
     )
 
+    flash = st.session_state.pop("flash_directorio", None)
+    if flash:
+        nivel, texto = flash
+        if nivel == "success":
+            st.success(texto)
+        elif nivel == "warning":
+            st.warning(texto)
+        else:
+            st.error(texto)
+
     solo_lectura_hist = es_anio_historico()
     if solo_lectura_hist:
         aviso_solo_lectura("Directorio de Catequizandos")
@@ -46,7 +56,7 @@ def mostrar_directorio():
 
     if puede_ed:
         with st.expander("➕ Registrar Nuevo Catequizando"):
-            with st.form("form_nuevo_catequizando", clear_on_submit=True):
+            with st.form("form_nuevo_catequizando", clear_on_submit=False):
                 c1, c2, c3 = st.columns(3)
                 dni_nuevo = c1.text_input("DNI del Joven (8 dígitos) *", max_chars=8)
                 nombres_nuevo = c2.text_input("Nombres *")
@@ -93,10 +103,13 @@ def mostrar_directorio():
                         )
                         if resp_crear.status_code in (200, 201):
                             st.cache_data.clear()
-                            st.success(f"Registrado correctamente. Token QR: {resp_crear.json().get('qr_token', '')}")
+                            st.session_state["flash_directorio"] = (
+                                "success",
+                                f"Registrado correctamente. Token QR: {resp_crear.json().get('qr_token', '')}",
+                            )
                             st.rerun()
                         else:
-                            st.error(f"Error ({resp_crear.status_code}): {extraer_error_api(resp_crear)}")
+                            st.error(extraer_error_api(resp_crear, "No se pudo registrar el catequizando."))
 
     lista = api_get("/api/v1/catequizandos")
     if lista is not None:
@@ -336,12 +349,17 @@ def mostrar_directorio():
                                         )
                                         if r_up.status_code == 200:
                                             st.cache_data.clear()
-                                            st.success("Datos actualizados correctamente.")
+                                            st.session_state["flash_directorio"] = (
+                                                "success",
+                                                "Datos actualizados correctamente.",
+                                            )
                                             st.rerun()
                                         else:
                                             st.error(
-                                                f"Error al actualizar ({r_up.status_code}): "
-                                                f"{extraer_error_api(r_up)}"
+                                                extraer_error_api(
+                                                    r_up,
+                                                    "No se pudieron actualizar los datos.",
+                                                )
                                             )
                         else:
                             st.write(
@@ -365,12 +383,17 @@ def mostrar_directorio():
                                 r_del = api_delete(f"/api/v1/catequizandos/{cat_obj['ID']}", timeout=15)
                                 if r_del.status_code == 200:
                                     st.cache_data.clear()
-                                    st.success("Catequizando eliminado.")
+                                    st.session_state["flash_directorio"] = (
+                                        "success",
+                                        "Catequizando eliminado.",
+                                    )
                                     st.rerun()
                                 else:
                                     st.error(
-                                        f"No se pudo eliminar ({r_del.status_code}): "
-                                        f"{extraer_error_api(r_del)}"
+                                        extraer_error_api(
+                                            r_del,
+                                            "No se pudo eliminar el catequizando.",
+                                        )
                                     )
         else:
             st.warning("Aún no hay catequizandos registrados.")

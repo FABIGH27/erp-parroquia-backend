@@ -275,5 +275,5 @@ def mostrar_resumen():
                     mostrar_botones_exportacion(df_riesgo, "alerta_baja_asistencia", "Reporte de Baja Asistencia")
             else:
                 st.info("Aún no hay catequizandos registrados.")
-    except Exception as e:
-        st.error(f"Error al conectar con Render: {e}")
+    except Exception:
+        st.error("No se pudo conectar con el servidor en este momento. Espera unos segundos y recarga la página.")

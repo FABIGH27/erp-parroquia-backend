@@ -28,6 +28,16 @@ def mostrar_asistencias():
         "assets/llama.jpg",
     )
 
+    flash = st.session_state.pop("flash_asistencias", None)
+    if flash:
+        nivel, texto = flash
+        if nivel == "success":
+            st.success(texto)
+        elif nivel == "warning":
+            st.warning(texto)
+        else:
+            st.error(texto)
+
     solo_lectura_hist = es_anio_historico()
     if solo_lectura_hist:
         aviso_solo_lectura("Control de Asistencias")
@@ -144,12 +154,17 @@ def mostrar_asistencias():
                                 r_del = api_delete(f"/api/v1/asistencias/{id_asis_sel}", timeout=15)
                                 if r_del.status_code == 200:
                                     st.cache_data.clear()
-                                    st.success("Asistencia eliminada.")
+                                    st.session_state["flash_asistencias"] = (
+                                        "success",
+                                        "Asistencia eliminada.",
+                                    )
                                     st.rerun()
                                 else:
                                     st.error(
-                                        f"No se pudo eliminar ({r_del.status_code}): "
-                                        f"{extraer_error_api(r_del, 'No se pudo eliminar la asistencia.')}"
+                                        extraer_error_api(
+                                            r_del,
+                                            "No se pudo eliminar la asistencia.",
+                                        )
                                     )
             else:
                 st.info(f"No hay asistencias registradas en {tipo_filtro} para el filtro seleccionado.")

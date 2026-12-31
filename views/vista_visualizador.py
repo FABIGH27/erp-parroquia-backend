@@ -60,7 +60,7 @@ def mostrar_visualizador():
         r_ficha = api_get_raw(f"/api/v1/catequizandos/{id_mostrar}/ficha-completa", timeout=15)
 
     if r_ficha.status_code != 200:
-        st.error(f"No se pudo cargar la ficha ({r_ficha.status_code}): {extraer_error_api(r_ficha)}")
+        st.error(extraer_error_api(r_ficha, "No se pudo cargar la ficha."))
         return
 
     ficha = r_ficha.json()
