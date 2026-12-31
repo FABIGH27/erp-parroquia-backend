@@ -58,7 +58,7 @@ def mostrar_secretaria():
     with tab_docs:
         st.subheader("Catálogo Anual de Documentos Requisito")
         if puede_ed:
-            with st.form("form_nuevo_doc", clear_on_submit=True):
+            with st.form("form_nuevo_doc", clear_on_submit=False):
                 c1, c2 = st.columns([3, 1])
                 nombre_doc = c1.text_input("Nombre del Documento", placeholder="Ej: Partida de Bautismo, Copia de DNI")
                 es_obligatorio = c2.checkbox("Obligatorio", value=True)
@@ -75,10 +75,10 @@ def mostrar_secretaria():
                         )
                         if r.status_code in [200, 201]:
                             st.cache_data.clear()
-                            st.success("Documento agregado al catálogo.")
+                            st.session_state["flash_secretaria"] = ("success", "Documento agregado al catálogo.")
                             st.rerun()
                         else:
-                            st.error(f"Error ({r.status_code}): {extraer_error_api(r)}")
+                            st.error(extraer_error_api(r, "No se pudo agregar el documento."))
 
         if lista_docs:
             st.dataframe(pd.DataFrame(lista_docs), use_container_width=True, hide_index=True)
@@ -95,7 +95,7 @@ def mostrar_secretaria():
                         r_del = api_delete(f"/api/v1/secretaria/documentos/{id_doc_sel}", timeout=15)
                         if r_del.status_code == 200:
                             st.cache_data.clear()
-                            st.success("Documento eliminado del catálogo.")
+                            st.session_state["flash_secretaria"] = ("success", "Documento eliminado del catálogo.")
                             st.rerun()
                         else:
                             st.error(extraer_error_api(r_del, "No se pudo eliminar el documento."))
@@ -110,17 +110,23 @@ def mostrar_secretaria():
         if puede_ed:
             with st.expander("📝 Registrar / Actualizar Documento de Catequizando", expanded=True):
                 if lista_jovenes and lista_docs:
-                    with st.form("form_expediente", clear_on_submit=True):
-                        opciones_j = {
-                            f"{j['Nombres']} {j['Apellidos']} (DNI: {j['DNI']})": j["DNI"]
-                            for j in lista_jovenes
-                        }
+                    opciones_j = {
+                        f"{j['DNI']} - {j['Nombres']} {j['Apellidos']}": j["DNI"]
+                        for j in lista_jovenes
+                    }
+                    dni_exp_sel = selector_con_buscador(
+                        "Catequizando",
+                        opciones_j,
+                        "exp_cat",
+                        placeholder="Escribe el DNI o nombre del catequizando...",
+                    )
+
+                    with st.form("form_expediente", clear_on_submit=False):
                         opciones_d = {d["nombre_doc"]: d["id_doc"] for d in lista_docs}
 
-                        c1, c2, c3 = st.columns(3)
-                        alumno_sel = c1.selectbox("Catequizando", list(opciones_j.keys()))
-                        doc_sel = c2.selectbox("Documento Requisito", list(opciones_d.keys()))
-                        estado_exp = c3.selectbox("Estado", ["Entregado", "Pendiente", "Observado"])
+                        c1, c2 = st.columns(2)
+                        doc_sel = c1.selectbox("Documento Requisito", list(opciones_d.keys()))
+                        estado_exp = c2.selectbox("Estado", ["Entregado", "Pendiente", "Observado"])
 
                         archivo_exp_up = None
                         if r2_ok and not r2_bloqueado:
@@ -133,55 +139,58 @@ def mostrar_secretaria():
                         btn_exp = st.form_submit_button("Guardar Estado", type="primary")
 
                         if btn_exp:
-                            resp_e = api_post(
-                                "/api/v1/secretaria/expedientes",
-                                json={
-                                    "dni_catequizando": opciones_j[alumno_sel],
-                                    "id_doc": opciones_d[doc_sel],
-                                    "estado": estado_exp,
-                                    "id_usuario": st.session_state.get("admin_id", 1),
-                                },
-                                timeout=15,
-                            )
-                            if resp_e.status_code in [200, 201]:
-                                id_exp_nuevo = resp_e.json().get("id_exp")
-                                msg_ok = "Expediente actualizado correctamente."
-                                if archivo_exp_up is not None and id_exp_nuevo:
-                                    with st.spinner("Optimizando y subiendo archivo a Cloudflare R2..."):
-                                        r_up = get_http_session().post(
-                                            f"{API_URL}/api/v1/secretaria/expedientes/{id_exp_nuevo}/archivo",
-                                            files={
-                                                "archivo": (
-                                                    archivo_exp_up.name,
-                                                    archivo_exp_up.getvalue(),
-                                                    archivo_exp_up.type or "application/octet-stream",
-                                                )
-                                            },
-                                            data={"marcar_entregado": "false"},
-                                            headers=auth_headers(),
-                                            timeout=60,
-                                        )
-                                    if r_up.status_code in (200, 201):
-                                        st.session_state.get("r2_links_activos", {}).pop(
-                                            ("expediente", int(id_exp_nuevo)), None
-                                        )
-                                        st.session_state["flash_secretaria"] = (
-                                            "success",
-                                            f"{msg_ok} Archivo adjuntado correctamente.",
-                                        )
-                                    else:
-                                        st.session_state["flash_secretaria"] = (
-                                            "warning",
-                                            f"{msg_ok} Sin embargo, el archivo no se pudo subir "
-                                            f"({r_up.status_code}): {extraer_error_api(r_up)}. "
-                                            "Puedes subirlo abajo en Archivo Digital Privado.",
-                                        )
-                                else:
-                                    st.session_state["flash_secretaria"] = ("success", msg_ok)
-                                st.cache_data.clear()
-                                st.rerun()
+                            if not dni_exp_sel:
+                                st.warning("Selecciona un catequizando.")
                             else:
-                                st.error(f"Error ({resp_e.status_code}): {extraer_error_api(resp_e)}")
+                                resp_e = api_post(
+                                    "/api/v1/secretaria/expedientes",
+                                    json={
+                                        "dni_catequizando": dni_exp_sel,
+                                        "id_doc": opciones_d[doc_sel],
+                                        "estado": estado_exp,
+                                        "id_usuario": st.session_state.get("admin_id", 1),
+                                    },
+                                    timeout=15,
+                                )
+                                if resp_e.status_code in [200, 201]:
+                                    id_exp_nuevo = resp_e.json().get("id_exp")
+                                    msg_ok = resp_e.json().get("mensaje") or "Expediente actualizado correctamente."
+                                    if archivo_exp_up is not None and id_exp_nuevo:
+                                        with st.spinner("Optimizando y subiendo archivo a Cloudflare R2..."):
+                                            r_up = get_http_session().post(
+                                                f"{API_URL}/api/v1/secretaria/expedientes/{id_exp_nuevo}/archivo",
+                                                files={
+                                                    "archivo": (
+                                                        archivo_exp_up.name,
+                                                        archivo_exp_up.getvalue(),
+                                                        archivo_exp_up.type or "application/octet-stream",
+                                                    )
+                                                },
+                                                data={"marcar_entregado": "false"},
+                                                headers=auth_headers(),
+                                                timeout=60,
+                                            )
+                                        if r_up.status_code in (200, 201):
+                                            st.session_state.get("r2_links_activos", {}).pop(
+                                                ("expediente", int(id_exp_nuevo)), None
+                                            )
+                                            st.session_state["flash_secretaria"] = (
+                                                "success",
+                                                f"{msg_ok} Archivo adjuntado correctamente.",
+                                            )
+                                        else:
+                                            st.session_state["flash_secretaria"] = (
+                                                "warning",
+                                                f"{msg_ok} Sin embargo, el archivo no se pudo subir: "
+                                                f"{extraer_error_api(r_up)} "
+                                                "Puedes subirlo abajo en Archivo Digital Privado.",
+                                            )
+                                    else:
+                                        st.session_state["flash_secretaria"] = ("success", msg_ok)
+                                    st.cache_data.clear()
+                                    st.rerun()
+                                else:
+                                    st.error(extraer_error_api(resp_e, "No se pudo actualizar el expediente."))
                 else:
                     st.warning("Necesitas tener al menos un catequizando y un documento en el catálogo.")
 
@@ -210,10 +219,7 @@ def mostrar_secretaria():
             timeout=15,
         )
         if resp_exp.status_code != 200:
-            st.error(
-                f"No se pudo consultar el expediente ({resp_exp.status_code}): "
-                f"{extraer_error_api(resp_exp)}"
-            )
+            st.error(extraer_error_api(resp_exp, "No se pudo consultar el expediente."))
             return
 
         docs_alumno = resp_exp.json().get("documentos", [])
@@ -291,10 +297,7 @@ def mostrar_secretaria():
                                 ("expediente", int(id_exp_sel)), None
                             )
                             st.cache_data.clear()
-                            st.success("Registro de expediente eliminado.")
+                            st.session_state["flash_secretaria"] = ("success", "Registro de expediente eliminado.")
                             st.rerun()
                         else:
-                            st.error(
-                                f"No se pudo eliminar ({r_del.status_code}): "
-                                f"{extraer_error_api(r_del)}"
-                            )
+                            st.error(extraer_error_api(r_del, "No se pudo eliminar el registro de expediente."))

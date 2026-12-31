@@ -63,7 +63,7 @@ def mostrar_tesoreria():
     with tab_conceptos:
         st.subheader("Catálogo Anual de Conceptos de Pago")
         if puede_ed:
-            with st.form("form_nuevo_concepto", clear_on_submit=True):
+            with st.form("form_nuevo_concepto", clear_on_submit=False):
                 c1, c2 = st.columns(2)
                 nombre_conc = c1.text_input("Nombre del Concepto", placeholder="Ej: Inscripción, Retiro, Ceremonia")
                 monto_base = c2.number_input("Monto Base (S/)", min_value=1.0, step=1.0)
@@ -80,10 +80,10 @@ def mostrar_tesoreria():
                         )
                         if r.status_code in [200, 201]:
                             st.cache_data.clear()
-                            st.success("Concepto agregado al catálogo.")
+                            st.session_state["flash_tesoreria"] = ("success", "Concepto agregado al catálogo.")
                             st.rerun()
                         else:
-                            st.error(f"Error ({r.status_code}): {extraer_error_api(r)}")
+                            st.error(extraer_error_api(r, "No se pudo agregar el concepto."))
 
         if lista_conceptos:
             st.dataframe(pd.DataFrame(lista_conceptos), use_container_width=True, hide_index=True)
@@ -108,7 +108,7 @@ def mostrar_tesoreria():
                         placeholder="Escribe el DNI o nombre del catequizando...",
                     )
 
-                    with st.form("form_pago", clear_on_submit=True):
+                    with st.form("form_pago", clear_on_submit=False):
                         opciones_c = {
                             f"{c['nombre_conc']} — Monto fijo: S/ {float(c['monto_base']):.2f}": c
                             for c in lista_conceptos
@@ -178,8 +178,8 @@ def mostrar_tesoreria():
                                         else:
                                             st.session_state["flash_tesoreria"] = (
                                                 "warning",
-                                                f"{msg_ok} Sin embargo, el comprobante no se pudo subir "
-                                                f"({r_up.status_code}): {extraer_error_api(r_up)}. "
+                                                f"{msg_ok} Sin embargo, el comprobante no se pudo subir: "
+                                                f"{extraer_error_api(r_up)} "
                                                 "Puedes subirlo abajo en Comprobante Digital Privado.",
                                             )
                                     else:
@@ -187,10 +187,7 @@ def mostrar_tesoreria():
                                     st.cache_data.clear()
                                     st.rerun()
                                 else:
-                                    st.error(
-                                        f"Error al registrar pago ({resp_p.status_code}): "
-                                        f"{extraer_error_api(resp_p)}"
-                                    )
+                                    st.error(extraer_error_api(resp_p, "No se pudo registrar el pago."))
                 else:
                     st.warning("Necesitas tener al menos un catequizando y un concepto de pago en el catálogo.")
 
@@ -276,13 +273,10 @@ def mostrar_tesoreria():
                                         ("pago", int(id_pago_sel)), None
                                     )
                                     st.cache_data.clear()
-                                    st.success("Pago anulado correctamente.")
+                                    st.session_state["flash_tesoreria"] = ("success", "Pago anulado correctamente.")
                                     st.rerun()
                                 else:
-                                    st.error(
-                                        f"No se pudo anular ({r_del.status_code}): "
-                                        f"{extraer_error_api(r_del, 'No se pudo anular el pago.')}"
-                                    )
+                                    st.error(extraer_error_api(r_del, "No se pudo anular el pago."))
             else:
                 st.info("Aún no hay pagos registrados.")
         else:
