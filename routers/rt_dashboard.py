@@ -8,6 +8,7 @@ import models
 from database import get_db
 from routers.rt_deps import (
     _a_hora_peru,
+    _ahora_utc_naive,
     obtener_anio_activo,
     obtener_usuario_actual,
     requerir_modulo,
@@ -177,10 +178,14 @@ def exportar_backup_completo(
     db: Session = Depends(get_db),
     _: models.Usuario = Depends(requerir_solo_admin),
 ):
-    ahora_utc = datetime.utcnow()
+    ahora_utc = _ahora_utc_naive()
     return {
         "fecha_backup": ahora_utc.isoformat(),
         "fecha_backup_peru": _a_hora_peru(ahora_utc),
+        "configuracion_sistema": [
+            {"clave": cfg.clave, "valor": cfg.valor}
+            for cfg in db.query(models.ConfiguracionSistema).all()
+        ],
         "roles": [
             {"id_rol": r.id_rol, "nombre_rol": r.nombre_rol, "nivel_acceso": r.nivel_acceso}
             for r in db.query(models.Rol).all()
@@ -302,6 +307,20 @@ def restaurar_backup_completo(
             return None
 
     try:
+        c_cfg = 0
+        for cfg in datos.get("configuracion_sistema", []):
+            clave = str(cfg.get("clave") or "").strip()
+            if not clave:
+                continue
+            existente = db.query(models.ConfiguracionSistema).filter(
+                models.ConfiguracionSistema.clave == clave
+            ).first()
+            if not existente:
+                db.add(models.ConfiguracionSistema(clave=clave, valor=str(cfg.get("valor", ""))))
+                c_cfg += 1
+        db.flush()
+        resumen["configuracion_sistema"] = c_cfg
+
         c_roles = 0
         for r in datos.get("roles", []):
             if not db.query(models.Rol).filter(models.Rol.id_rol == r["id_rol"]).first():
@@ -456,9 +475,9 @@ def restaurar_backup_completo(
         resumen["expedientes"] = c_exp
 
         return {"mensaje": "Restauración completada exitosamente", "registros_restaurados": resumen}
-    except Exception as e:
+    except Exception:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Error al restaurar backup: {str(e)}")
+        raise
 
 
 class AnioActivoUpdate(BaseModel):
@@ -509,7 +528,7 @@ def actualizar_anio_activo(
     existe_en_db = db.query(models.Catequizando.id_cateq).filter(
         models.Catequizando.anio_ciclo == datos.anio
     ).first() is not None
-    max_anio_nuevo = datetime.utcnow().year + 1
+    max_anio_nuevo = _ahora_utc_naive().year + 1
 
     if not existe_en_db and (datos.anio < 2024 or datos.anio > max_anio_nuevo):
         raise HTTPException(
@@ -525,7 +544,7 @@ def actualizar_anio_activo(
     else:
         db.add(models.ConfiguracionSistema(clave="anio_activo", valor=str(datos.anio)))
 
-    ahora = datetime.utcnow()
+    ahora = _ahora_utc_naive()
     codigos_activos_otro_anio = db.query(func.count(models.CodigoServicio.id_codigo)).filter(
         models.CodigoServicio.anio_ciclo != datos.anio,
         models.CodigoServicio.activo == True,

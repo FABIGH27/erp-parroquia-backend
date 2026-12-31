@@ -102,7 +102,7 @@ def _construir_ficha_completa(alumno: models.Catequizando, db: Session) -> dict:
         base = float(c.monto_base)
         pagado = pagos_por_concepto.get(c.id_concepto, 0.0)
         debe = max(0.0, round(base - pagado, 2))
-        estado_p = "Pagado" if debe == 0 else ("Parcial" if pagado > 0 else "Pendiente")
+        estado_p = "Pagado" if debe == 0 else "Pendiente"
         resumen_pagos.append({
             "Concepto": c.nombre_conc,
             "Monto Base (S/)": base,
@@ -530,11 +530,13 @@ def consultar_ficha_por_dni(
     ficha = _construir_ficha_completa(alumno, db)
     for campo_privado in ("Celular Joven", "Apoderado 1", "Apoderado 2"):
         ficha["datos"].pop(campo_privado, None)
+    for a in ficha.get("asistencias", []):
+        a.pop("registrado_por", None)
     for p in ficha.get("pagos", {}).get("historial", []):
-        for k in ("tiene_archivo", "archivo_nombre", "archivo_mime", "archivo_tamano"):
+        for k in ("Registrado por", "tiene_archivo", "archivo_nombre", "archivo_mime", "archivo_tamano"):
             p.pop(k, None)
     for d in ficha.get("documentos", []):
-        for k in ("id_exp", "tiene_archivo", "archivo_nombre", "archivo_mime", "archivo_tamano"):
+        for k in ("id_exp", "Registrado por", "tiene_archivo", "archivo_nombre", "archivo_mime", "archivo_tamano"):
             d.pop(k, None)
     ficha["anio_ciclo"] = alumno.anio_ciclo
     return ficha
