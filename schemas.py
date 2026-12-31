@@ -38,6 +38,7 @@ class ExpedienteCreate(BaseModel):
     dni_catequizando: str = Field(..., min_length=8, max_length=8, examples=["24216557"])
     id_doc: int = Field(..., examples=[1])
     estado: Literal["Entregado", "Pendiente", "Observado"]
+    observacion: Optional[str] = Field(default=None, max_length=255)
     id_usuario: Optional[int] = Field(default=None, description="Ignorado en servidor (usa JWT)")
 
 

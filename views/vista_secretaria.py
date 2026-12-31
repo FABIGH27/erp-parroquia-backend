@@ -1,9 +1,12 @@
 import pandas as pd
 import streamlit as st
 from utils.adjuntos import (
+    MAX_UPLOAD_BYTES,
     etiqueta_adjunto,
     mostrar_barra_cuota_r2,
     mostrar_visor_adjunto_r2,
+    preparar_archivo_para_envio,
+    selector_captura_adjunto,
 )
 from utils.api import (
     API_URL,
@@ -108,6 +111,7 @@ def mostrar_secretaria():
         lista_jovenes = api_get("/api/v1/catequizandos") or []
 
         if puede_ed:
+            sec_ver = st.session_state.get("sec_form_ver", 0)
             with st.expander("📝 Registrar / Actualizar Documento de Catequizando", expanded=True):
                 if lista_jovenes and lista_docs:
                     opciones_j = {
@@ -121,51 +125,71 @@ def mostrar_secretaria():
                         placeholder="Escribe el DNI o nombre del catequizando...",
                     )
 
-                    with st.form("form_expediente", clear_on_submit=False):
-                        opciones_d = {d["nombre_doc"]: d["id_doc"] for d in lista_docs}
+                    opciones_d = {d["nombre_doc"]: d["id_doc"] for d in lista_docs}
+                    c1, c2 = st.columns(2)
+                    doc_sel = c1.selectbox(
+                        "Documento Requisito",
+                        list(opciones_d.keys()),
+                        key=f"sec_doc_sel_{sec_ver}",
+                    )
+                    estado_exp = c2.selectbox(
+                        "Estado",
+                        ["Entregado", "Pendiente", "Observado"],
+                        key=f"sec_est_sel_{sec_ver}",
+                    )
 
-                        c1, c2 = st.columns(2)
-                        doc_sel = c1.selectbox("Documento Requisito", list(opciones_d.keys()))
-                        estado_exp = c2.selectbox("Estado", ["Entregado", "Pendiente", "Observado"])
+                    observacion_txt = ""
+                    if estado_exp == "Observado":
+                        observacion_txt = st.text_input(
+                            "Motivo de la observación *",
+                            max_chars=255,
+                            placeholder="Ej: Falta firma del párroco, copia borrosa, nombre incompleto...",
+                            key=f"sec_obs_txt_{sec_ver}",
+                        )
 
-                        archivo_exp_up = None
-                        if r2_ok and not r2_bloqueado:
-                            archivo_exp_up = st.file_uploader(
-                                "Archivo digital (opcional, máx. 5 MB: PDF, JPG, PNG o WEBP)",
-                                type=["pdf", "jpg", "jpeg", "png", "webp"],
-                                key="up_exp_inicial",
+                    archivo_exp_up = None
+                    es_camara_exp = False
+                    if r2_ok and not r2_bloqueado:
+                        archivo_exp_up, es_camara_exp = selector_captura_adjunto(
+                            key_prefix=f"exp_inicial_{sec_ver}",
+                            etiqueta_archivo="Archivo digital (opcional, máx. 5 MB: PDF, JPG, PNG o WEBP)",
+                            etiqueta_camara="Tomar foto del documento al instante (opcional)",
+                            prefijo_camara="expediente",
+                        )
+
+                    if st.button("💾 Guardar Estado", type="primary", key=f"btn_guardar_exp_{sec_ver}"):
+                        if not dni_exp_sel:
+                            st.warning("Selecciona un catequizando.")
+                        elif estado_exp == "Observado" and not observacion_txt.strip():
+                            st.warning("Indica el motivo por el cual el documento queda como 'Observado'.")
+                        elif archivo_exp_up is not None and getattr(archivo_exp_up, "size", 0) > MAX_UPLOAD_BYTES:
+                            st.error("El archivo supera el tamaño máximo permitido (5 MB).")
+                        else:
+                            resp_e = api_post(
+                                "/api/v1/secretaria/expedientes",
+                                json={
+                                    "dni_catequizando": dni_exp_sel,
+                                    "id_doc": opciones_d[doc_sel],
+                                    "estado": estado_exp,
+                                    "observacion": observacion_txt.strip() if estado_exp == "Observado" else None,
+                                    "id_usuario": st.session_state.get("admin_id", 1),
+                                },
+                                timeout=15,
                             )
-
-                        btn_exp = st.form_submit_button("Guardar Estado", type="primary")
-
-                        if btn_exp:
-                            if not dni_exp_sel:
-                                st.warning("Selecciona un catequizando.")
-                            else:
-                                resp_e = api_post(
-                                    "/api/v1/secretaria/expedientes",
-                                    json={
-                                        "dni_catequizando": dni_exp_sel,
-                                        "id_doc": opciones_d[doc_sel],
-                                        "estado": estado_exp,
-                                        "id_usuario": st.session_state.get("admin_id", 1),
-                                    },
-                                    timeout=15,
-                                )
-                                if resp_e.status_code in [200, 201]:
-                                    id_exp_nuevo = resp_e.json().get("id_exp")
-                                    msg_ok = resp_e.json().get("mensaje") or "Expediente actualizado correctamente."
-                                    if archivo_exp_up is not None and id_exp_nuevo:
+                            if resp_e.status_code in [200, 201]:
+                                id_exp_nuevo = resp_e.json().get("id_exp")
+                                msg_ok = resp_e.json().get("mensaje") or "Expediente actualizado correctamente."
+                                if archivo_exp_up is not None and id_exp_nuevo:
+                                    nombre_env, bytes_env, mime_env = preparar_archivo_para_envio(
+                                        archivo_exp_up,
+                                        es_camara=es_camara_exp,
+                                        prefijo_camara="expediente",
+                                    )
+                                    try:
                                         with st.spinner("Optimizando y subiendo archivo a Cloudflare R2..."):
                                             r_up = get_http_session().post(
                                                 f"{API_URL}/api/v1/secretaria/expedientes/{id_exp_nuevo}/archivo",
-                                                files={
-                                                    "archivo": (
-                                                        archivo_exp_up.name,
-                                                        archivo_exp_up.getvalue(),
-                                                        archivo_exp_up.type or "application/octet-stream",
-                                                    )
-                                                },
+                                                files={"archivo": (nombre_env, bytes_env, mime_env)},
                                                 data={"marcar_entregado": "false"},
                                                 headers=auth_headers(),
                                                 timeout=60,
@@ -185,12 +209,20 @@ def mostrar_secretaria():
                                                 f"{extraer_error_api(r_up)} "
                                                 "Puedes subirlo abajo en Archivo Digital Privado.",
                                             )
-                                    else:
-                                        st.session_state["flash_secretaria"] = ("success", msg_ok)
-                                    st.cache_data.clear()
-                                    st.rerun()
+                                    except Exception as exc:
+                                        st.session_state["flash_secretaria"] = (
+                                            "warning",
+                                            f"{msg_ok} Sin embargo, falló la subida del archivo: "
+                                            f"{extraer_error_api(exc, 'Error de conexión.')} "
+                                            "Puedes intentarlo abajo en Archivo Digital Privado.",
+                                        )
                                 else:
-                                    st.error(extraer_error_api(resp_e, "No se pudo actualizar el expediente."))
+                                    st.session_state["flash_secretaria"] = ("success", msg_ok)
+                                st.session_state["sec_form_ver"] = sec_ver + 1
+                                st.cache_data.clear()
+                                st.rerun()
+                            else:
+                                st.error(extraer_error_api(resp_e, "No se pudo actualizar el expediente."))
                 else:
                     st.warning("Necesitas tener al menos un catequizando y un documento en el catálogo.")
 
@@ -233,6 +265,7 @@ def mostrar_secretaria():
                 "Documento": d["documento"],
                 "Obligatorio": "Sí" if d.get("obligatorio") else "No",
                 "Estado": d["estado"],
+                "Observación": (d.get("observacion") or "-") if d.get("estado") == "Observado" else "-",
                 "Archivo Digital": etiqueta_adjunto(d),
                 "Fecha Recepción": d.get("fecha_recepcion", "-"),
                 "Registrado por": d.get("registrado_por", "-"),
@@ -261,6 +294,8 @@ def mostrar_secretaria():
             key=f"sel_arch_{dni_consulta}",
         )
         doc_arch = opciones_arch[doc_arch_lbl]
+        if doc_arch.get("estado") == "Observado" and doc_arch.get("observacion"):
+            st.warning(f"**Motivo de observación:** {doc_arch['observacion']}")
         mostrar_visor_adjunto_r2(
             tipo_recurso="expediente",
             id_registro=doc_arch["id_exp"],

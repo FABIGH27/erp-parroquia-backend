@@ -189,7 +189,10 @@ with tab_asis:
 with tab_docs:
     if documentos:
         df_docs = pd.DataFrame(documentos)
-        cols_docs = [c for c in ["Documento", "Obligatorio", "Estado", "Fecha Recepción"] if c in df_docs.columns]
+        cols_docs = [
+            c for c in ["Documento", "Obligatorio", "Estado", "Observación", "Fecha Recepción"]
+            if c in df_docs.columns
+        ]
         st.dataframe(
             df_docs[cols_docs],
             use_container_width=True,

@@ -44,6 +44,7 @@ with engine.connect() as conn:
         "ALTER TABLE conceptos_pago ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
         "ALTER TABLE pagos ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
         "ALTER TABLE expedientes ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
+        "ALTER TABLE expedientes ADD COLUMN observacion VARCHAR(255) NULL",
         "ALTER TABLE codigos_servicio ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
         "ALTER TABLE historial_escaneos ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
     ]
@@ -120,6 +121,7 @@ _NOMBRES_CAMPOS_VISIBLES = {
     "nombre_doc": "Nombre del documento",
     "es_obligatorio": "Obligatoriedad",
     "estado": "Estado",
+    "observacion": "Motivo de observación",
     "tipo_asistencia": "Tipo de asistencia",
     "detalle_evento": "Tema, misa o actividad",
     "colegio_permitido": "Colegio permitido",

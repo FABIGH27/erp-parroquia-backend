@@ -113,7 +113,7 @@ def obtener_alertas_dashboard(
         mapa_pagos = {(r[0], r[1]): float(r[2] or 0) for r in pagos_agg}
 
     docs_obligatorios = []
-    mapa_exp: Dict[tuple[int, int], str] = {}
+    mapa_exp: Dict[tuple[int, int], tuple[str, str | None]] = {}
     if ver_secretaria:
         docs_obligatorios = db.query(models.DocumentoRequisito).filter(
             models.DocumentoRequisito.es_obligatorio == True
@@ -122,10 +122,11 @@ def obtener_alertas_dashboard(
             models.Expediente.id_cateq,
             models.Expediente.id_doc,
             models.Expediente.estado,
+            models.Expediente.observacion,
         ).filter(
             models.Expediente.anio_ciclo == anio_obj
         ).all()
-        mapa_exp = {(r[0], r[1]): r[2] for r in expedientes}
+        mapa_exp = {(r[0], r[1]): (r[2], r[3]) for r in expedientes}
 
     asis_agg = (
         db.query(
@@ -164,7 +165,7 @@ def obtener_alertas_dashboard(
 
         if ver_secretaria:
             for d in docs_obligatorios:
-                estado = mapa_exp.get((j.id_cateq, d.id_doc), "Sin entregar")
+                estado, obs = mapa_exp.get((j.id_cateq, d.id_doc), ("Sin entregar", None))
                 if estado != "Entregado":
                     docs_pendientes.append({
                         "DNI": j.dni,
@@ -173,6 +174,7 @@ def obtener_alertas_dashboard(
                         "Grupo": j.grupo or "Sin asignar",
                         "Documento": d.nombre_doc,
                         "Estado": estado,
+                        "Observación": (obs or "-") if estado == "Observado" else "-",
                     })
 
         cat = mapa_asis.get((j.id_cateq, "Catequesis"), 0)
@@ -301,6 +303,7 @@ def exportar_backup_completo(
                 "id_doc": e.id_doc,
                 "id_usuario": e.id_usuario,
                 "estado": e.estado,
+                "observacion": e.observacion,
                 "fecha_rec": e.fecha_rec.isoformat() if e.fecha_rec else None,
                 "anio_ciclo": e.anio_ciclo,
                 "archivo_key": e.archivo_key,
@@ -487,6 +490,7 @@ def restaurar_backup_completo(
                     id_doc=e["id_doc"],
                     id_usuario=e.get("id_usuario"),
                     estado=e["estado"],
+                    observacion=e.get("observacion"),
                     fecha_rec=_parse_fecha(e.get("fecha_rec")),
                     anio_ciclo=e.get("anio_ciclo", 2026),
                     archivo_key=e.get("archivo_key"),

@@ -1,6 +1,6 @@
 -- ==============================================================================
--- ESQUEMA EN PRODUCCIÓN (erp_parroquia - TiDB Cloud / 12 tablas, 97 columnas)
--- Sincronizado con models.py, columnas de Cloudflare R2, permisos TMP-* e índices UNIQUE.
+-- ESQUEMA EN PRODUCCIÓN (erp_parroquia - TiDB Cloud / 12 tablas, 98 columnas)
+-- Sincronizado con models.py, columnas de Cloudflare R2, observacion, permisos TMP-* e índices UNIQUE.
 -- ==============================================================================
 CREATE DATABASE IF NOT EXISTS erp_parroquia
     CHARACTER SET utf8mb4
@@ -168,6 +168,7 @@ CREATE TABLE IF NOT EXISTS expedientes (
     id_doc INT NOT NULL,
     id_usuario INT NOT NULL,
     estado ENUM('Entregado','Pendiente','Observado') NOT NULL,
+    observacion VARCHAR(255) NULL,
     fecha_rec TIMESTAMP NULL DEFAULT NULL,
     anio_ciclo INT NOT NULL DEFAULT 2026,
     archivo_key VARCHAR(255) NULL,

@@ -356,6 +356,37 @@ def subir_objeto_r2(key: str, contenido: bytes, content_type: str):
         ) from e
 
 
+def descargar_objeto_r2(key: str) -> tuple[bytes, str]:
+    cliente, bucket = _obtener_cliente_y_bucket()
+    try:
+        resp = cliente.get_object(Bucket=bucket, Key=key)
+        cuerpo = resp["Body"]
+        try:
+            contenido = cuerpo.read()
+        finally:
+            cuerpo.close()
+        content_type = resp.get("ContentType") or "application/octet-stream"
+        return contenido, content_type
+    except ClientError as e:
+        codigo = e.response.get("Error", {}).get("Code", "ClientError")
+        if codigo in ("NoSuchKey", "404", "NotFound"):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="El archivo no existe en el almacenamiento privado (puede haber sido eliminado).",
+            ) from e
+        logger.exception("Error leyendo archivo desde R2 (%s): %s", key, codigo)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="No se pudo recuperar el archivo desde el almacenamiento privado. Intenta nuevamente en unos segundos.",
+        ) from e
+    except BotoCoreError as e:
+        logger.exception("Error de conexión leyendo archivo desde R2 (%s)", key)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="No se pudo conectar con el almacenamiento privado para leer el archivo.",
+        ) from e
+
+
 def generar_url_firmada_lectura(
     key: str,
     nombre_archivo: str | None = None,

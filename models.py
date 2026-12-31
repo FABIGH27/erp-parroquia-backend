@@ -146,6 +146,7 @@ class Expediente(Base):
     id_doc = Column(Integer, ForeignKey("documentos_requisito.id_doc", ondelete="RESTRICT"), nullable=False)
     id_usuario = Column(Integer, ForeignKey("usuarios.id_usuario", ondelete="RESTRICT"), nullable=False)
     estado = Column(Enum("Entregado", "Pendiente", "Observado"), nullable=False)
+    observacion = Column(String(255), nullable=True)
     fecha_rec = Column(TIMESTAMP, nullable=True, default=None)
     anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
     archivo_key = Column(String(255), nullable=True)

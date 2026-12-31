@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+import re
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -15,6 +16,7 @@ from routers.rt_deps import (
 from utils_r2 import (
     MAX_ARCHIVO_BYTES,
     construir_key_archivo,
+    descargar_objeto_r2,
     eliminar_objeto_r2,
     generar_url_firmada_lectura,
     procesar_archivo_adjunto,
@@ -112,6 +114,16 @@ def registrar_o_actualizar_expediente(
     db: Session = Depends(get_db),
     usuario_actual: models.Usuario = Depends(requerir_modulo("secretaria", "escribir")),
 ):
+    obs_limpia = (exp.observacion or "").strip() or None
+    if exp.estado == "Observado":
+        if not obs_limpia:
+            raise HTTPException(
+                status_code=400,
+                detail="Indica el motivo de la observación (ej: falta firma del párroco o documento ilegible).",
+            )
+    else:
+        obs_limpia = None
+
     anio_actual = obtener_anio_activo(db)
     alumno = db.query(models.Catequizando).filter(
         models.Catequizando.dni == exp.dni_catequizando.strip(),
@@ -141,17 +153,22 @@ def registrar_o_actualizar_expediente(
             and exp.estado == "Entregado"
             and registro.fecha_rec is not None
         ):
+            if registro.observacion is not None:
+                registro.observacion = None
+                db.commit()
             return {
                 "mensaje": "El expediente ya estaba como 'Entregado'; se conservó la fecha original de recepción.",
                 "id_exp": registro.id_exp,
                 "alumno": f"{alumno.nombres} {alumno.apellidos}",
                 "documento": documento.nombre_doc,
                 "estado": registro.estado,
+                "observacion": None,
                 "fecha_rec": _a_hora_peru(registro.fecha_rec),
                 "tiene_archivo": bool(registro.archivo_key),
             }
 
         registro.estado = exp.estado
+        registro.observacion = obs_limpia
         registro.id_usuario = usuario_actual.id_usuario
         registro.fecha_rec = func.now() if exp.estado == "Entregado" else None
         accion = "actualizado"
@@ -161,6 +178,7 @@ def registrar_o_actualizar_expediente(
             id_doc=documento.id_doc,
             id_usuario=usuario_actual.id_usuario,
             estado=exp.estado,
+            observacion=obs_limpia,
             fecha_rec=func.now() if exp.estado == "Entregado" else None,
             anio_ciclo=alumno.anio_ciclo,
         )
@@ -176,6 +194,7 @@ def registrar_o_actualizar_expediente(
         "alumno": f"{alumno.nombres} {alumno.apellidos}",
         "documento": documento.nombre_doc,
         "estado": registro.estado,
+        "observacion": registro.observacion,
         "fecha_rec": _a_hora_peru(registro.fecha_rec),
         "tiene_archivo": bool(registro.archivo_key),
     }
@@ -205,6 +224,7 @@ def consultar_expediente_alumno(
             models.DocumentoRequisito.nombre_doc,
             models.DocumentoRequisito.es_obligatorio,
             models.Expediente.estado,
+            models.Expediente.observacion,
             models.Expediente.fecha_rec,
             models.Expediente.archivo_key,
             models.Expediente.archivo_nombre,
@@ -227,6 +247,7 @@ def consultar_expediente_alumno(
                 "documento": r.nombre_doc,
                 "obligatorio": r.es_obligatorio,
                 "estado": r.estado,
+                "observacion": r.observacion or "",
                 "fecha_recepcion": _a_hora_peru(r.fecha_rec),
                 "registrado_por": r.registrado_por or "Sistema",
                 "tiene_archivo": bool(r.archivo_key),
@@ -292,6 +313,7 @@ def subir_archivo_expediente(
         exp.id_usuario = usuario_actual.id_usuario
         if marcar_entregado and exp.estado != "Entregado":
             exp.estado = "Entregado"
+            exp.observacion = None
             exp.fecha_rec = func.now()
         db.commit()
         db.refresh(exp)
@@ -311,6 +333,33 @@ def subir_archivo_expediente(
         archivo_nombre=exp.archivo_nombre,
         archivo_mime=exp.archivo_mime,
         archivo_tamano=exp.archivo_tamano,
+    )
+
+
+@router.get(
+    "/api/v1/secretaria/expedientes/{id_exp}/archivo-contenido",
+    tags=["Secretaría"],
+)
+def descargar_contenido_archivo_expediente(
+    id_exp: int,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_modulo("secretaria", "leer")),
+):
+    exp = db.query(models.Expediente).filter(models.Expediente.id_exp == id_exp).first()
+    if not exp:
+        raise HTTPException(status_code=404, detail="Registro de expediente no encontrado.")
+    if not exp.archivo_key:
+        raise HTTPException(status_code=404, detail="Este expediente no tiene un archivo digital adjunto.")
+
+    contenido, mime_r2 = descargar_objeto_r2(exp.archivo_key)
+    nombre_seguro = re.sub(r"[^A-Za-z0-9._-]", "_", exp.archivo_nombre or "documento")
+    return Response(
+        content=contenido,
+        media_type=exp.archivo_mime or mime_r2 or "application/octet-stream",
+        headers={
+            "Content-Disposition": f'inline; filename="{nombre_seguro}"',
+            "Cache-Control": "private, no-store",
+        },
     )
 
 

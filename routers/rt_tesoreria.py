@@ -1,5 +1,6 @@
+import re
 from decimal import Decimal, InvalidOperation
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -16,6 +17,7 @@ from routers.rt_deps import (
 from utils_r2 import (
     MAX_ARCHIVO_BYTES,
     construir_key_archivo,
+    descargar_objeto_r2,
     eliminar_objeto_r2,
     generar_url_firmada_lectura,
     procesar_archivo_adjunto,
@@ -378,6 +380,33 @@ def subir_comprobante_pago(
         archivo_nombre=pago.archivo_nombre,
         archivo_mime=pago.archivo_mime,
         archivo_tamano=pago.archivo_tamano,
+    )
+
+
+@router.get(
+    "/api/v1/tesoreria/pagos/{id_pago}/archivo-contenido",
+    tags=["Tesorería"],
+)
+def descargar_contenido_comprobante_pago(
+    id_pago: int,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_modulo("tesoreria", "leer")),
+):
+    pago = db.query(models.Pago).filter(models.Pago.id_pago == id_pago).first()
+    if not pago:
+        raise HTTPException(status_code=404, detail="Pago no encontrado.")
+    if not pago.archivo_key:
+        raise HTTPException(status_code=404, detail="Este pago no tiene un comprobante adjunto.")
+
+    contenido, mime_r2 = descargar_objeto_r2(pago.archivo_key)
+    nombre_seguro = re.sub(r"[^A-Za-z0-9._-]", "_", pago.archivo_nombre or "comprobante")
+    return Response(
+        content=contenido,
+        media_type=pago.archivo_mime or mime_r2 or "application/octet-stream",
+        headers={
+            "Content-Disposition": f'inline; filename="{nombre_seguro}"',
+            "Cache-Control": "private, no-store",
+        },
     )
 
 
