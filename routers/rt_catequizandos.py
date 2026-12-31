@@ -38,7 +38,13 @@ def _requerir_lectura_padron(
     )
 
 
-def _construir_ficha_completa(alumno: models.Catequizando, db: Session) -> dict:
+def _construir_ficha_completa(
+    alumno: models.Catequizando,
+    db: Session,
+    *,
+    incluir_pagos: bool = True,
+    incluir_documentos: bool = True,
+) -> dict:
     id_cateq = alumno.id_cateq
 
     asistencias_db = (
@@ -68,100 +74,103 @@ def _construir_ficha_completa(alumno: models.Catequizando, db: Session) -> dict:
         for a in asistencias_db
     ]
 
-    conceptos = db.query(models.ConceptoPago).filter(
-        models.ConceptoPago.anio_ciclo == alumno.anio_ciclo
-    ).all()
-    pagos_db = (
-        db.query(
-            models.Pago.id_pago,
-            models.Pago.id_concepto,
-            models.ConceptoPago.nombre_conc,
-            models.Pago.codigo_boleta,
-            models.Pago.monto,
-            models.Pago.metodo_pago,
-            models.Pago.fecha_hora,
-            models.Pago.archivo_key,
-            models.Pago.archivo_nombre,
-            models.Pago.archivo_mime,
-            models.Pago.archivo_tamano,
-            models.Usuario.nombres.label("registrado_por"),
-        )
-        .join(models.ConceptoPago, models.Pago.id_concepto == models.ConceptoPago.id_concepto)
-        .outerjoin(models.Usuario, models.Pago.id_usuario == models.Usuario.id_usuario)
-        .filter(models.Pago.id_cateq == id_cateq)
-        .order_by(models.Pago.fecha_hora.desc())
-        .all()
-    )
-
-    pagos_por_concepto = {}
-    for p in pagos_db:
-        pagos_por_concepto[p.id_concepto] = pagos_por_concepto.get(p.id_concepto, 0.0) + float(p.monto)
-
     resumen_pagos = []
-    for c in conceptos:
-        base = float(c.monto_base)
-        pagado = pagos_por_concepto.get(c.id_concepto, 0.0)
-        debe = max(0.0, round(base - pagado, 2))
-        estado_p = "Pagado" if debe == 0 else "Pendiente"
-        resumen_pagos.append({
-            "Concepto": c.nombre_conc,
-            "Monto Base (S/)": base,
-            "Pagado (S/)": pagado,
-            "Debe (S/)": debe,
-            "Estado": estado_p,
-        })
-
-    historial_pagos = [
-        {
-            "ID": p.id_pago,
-            "Concepto": p.nombre_conc,
-            "Boleta": p.codigo_boleta or "-",
-            "Monto (S/)": float(p.monto),
-            "Método": p.metodo_pago,
-            "Fecha y Hora": _a_hora_peru(p.fecha_hora),
-            "Registrado por": p.registrado_por or "Sistema",
-            "tiene_archivo": bool(p.archivo_key),
-            "archivo_nombre": p.archivo_nombre,
-            "archivo_mime": p.archivo_mime,
-            "archivo_tamano": p.archivo_tamano,
-        }
-        for p in pagos_db
-    ]
-
-    docs_catalogo = db.query(models.DocumentoRequisito).all()
-    exp_db = (
-        db.query(
-            models.Expediente.id_exp,
-            models.Expediente.id_doc,
-            models.Expediente.estado,
-            models.Expediente.fecha_rec,
-            models.Expediente.archivo_key,
-            models.Expediente.archivo_nombre,
-            models.Expediente.archivo_mime,
-            models.Expediente.archivo_tamano,
-            models.Usuario.nombres.label("registrado_por"),
+    historial_pagos = []
+    if incluir_pagos:
+        conceptos = db.query(models.ConceptoPago).filter(
+            models.ConceptoPago.anio_ciclo == alumno.anio_ciclo
+        ).all()
+        pagos_db = (
+            db.query(
+                models.Pago.id_pago,
+                models.Pago.id_concepto,
+                models.ConceptoPago.nombre_conc,
+                models.Pago.codigo_boleta,
+                models.Pago.monto,
+                models.Pago.metodo_pago,
+                models.Pago.fecha_hora,
+                models.Pago.archivo_key,
+                models.Pago.archivo_nombre,
+                models.Pago.archivo_mime,
+                models.Pago.archivo_tamano,
+                models.Usuario.nombres.label("registrado_por"),
+            )
+            .join(models.ConceptoPago, models.Pago.id_concepto == models.ConceptoPago.id_concepto)
+            .outerjoin(models.Usuario, models.Pago.id_usuario == models.Usuario.id_usuario)
+            .filter(models.Pago.id_cateq == id_cateq)
+            .order_by(models.Pago.fecha_hora.desc())
+            .all()
         )
-        .outerjoin(models.Usuario, models.Expediente.id_usuario == models.Usuario.id_usuario)
-        .filter(models.Expediente.id_cateq == id_cateq)
-        .all()
-    )
-    mapa_exp = {e.id_doc: e for e in exp_db}
+
+        pagos_por_concepto = {}
+        for p in pagos_db:
+            pagos_por_concepto[p.id_concepto] = pagos_por_concepto.get(p.id_concepto, 0.0) + float(p.monto)
+
+        for c in conceptos:
+            base = float(c.monto_base)
+            pagado = pagos_por_concepto.get(c.id_concepto, 0.0)
+            debe = max(0.0, round(base - pagado, 2))
+            estado_p = "Pagado" if debe == 0 else "Pendiente"
+            resumen_pagos.append({
+                "Concepto": c.nombre_conc,
+                "Monto Base (S/)": base,
+                "Pagado (S/)": pagado,
+                "Debe (S/)": debe,
+                "Estado": estado_p,
+            })
+
+        historial_pagos = [
+            {
+                "ID": p.id_pago,
+                "Concepto": p.nombre_conc,
+                "Boleta": p.codigo_boleta or "-",
+                "Monto (S/)": float(p.monto),
+                "Método": p.metodo_pago,
+                "Fecha y Hora": _a_hora_peru(p.fecha_hora),
+                "Registrado por": p.registrado_por or "Sistema",
+                "tiene_archivo": bool(p.archivo_key),
+                "archivo_nombre": p.archivo_nombre,
+                "archivo_mime": p.archivo_mime,
+                "archivo_tamano": p.archivo_tamano,
+            }
+            for p in pagos_db
+        ]
 
     documentos_lista = []
-    for d in docs_catalogo:
-        reg = mapa_exp.get(d.id_doc)
-        documentos_lista.append({
-            "id_exp": reg.id_exp if reg else None,
-            "Documento": d.nombre_doc,
-            "Obligatorio": "Sí" if d.es_obligatorio else "No",
-            "Estado": reg.estado if reg else "Sin entregar",
-            "Fecha Recepción": _a_hora_peru(reg.fecha_rec) if (reg and reg.fecha_rec) else "-",
-            "Registrado por": (reg.registrado_por or "Sistema") if reg else "-",
-            "tiene_archivo": bool(reg and reg.archivo_key),
-            "archivo_nombre": reg.archivo_nombre if reg else None,
-            "archivo_mime": reg.archivo_mime if reg else None,
-            "archivo_tamano": reg.archivo_tamano if reg else None,
-        })
+    if incluir_documentos:
+        docs_catalogo = db.query(models.DocumentoRequisito).all()
+        exp_db = (
+            db.query(
+                models.Expediente.id_exp,
+                models.Expediente.id_doc,
+                models.Expediente.estado,
+                models.Expediente.fecha_rec,
+                models.Expediente.archivo_key,
+                models.Expediente.archivo_nombre,
+                models.Expediente.archivo_mime,
+                models.Expediente.archivo_tamano,
+                models.Usuario.nombres.label("registrado_por"),
+            )
+            .outerjoin(models.Usuario, models.Expediente.id_usuario == models.Usuario.id_usuario)
+            .filter(models.Expediente.id_cateq == id_cateq)
+            .all()
+        )
+        mapa_exp = {e.id_doc: e for e in exp_db}
+
+        for d in docs_catalogo:
+            reg = mapa_exp.get(d.id_doc)
+            documentos_lista.append({
+                "id_exp": reg.id_exp if reg else None,
+                "Documento": d.nombre_doc,
+                "Obligatorio": "Sí" if d.es_obligatorio else "No",
+                "Estado": reg.estado if reg else "Sin entregar",
+                "Fecha Recepción": _a_hora_peru(reg.fecha_rec) if (reg and reg.fecha_rec) else "-",
+                "Registrado por": (reg.registrado_por or "Sistema") if reg else "-",
+                "tiene_archivo": bool(reg and reg.archivo_key),
+                "archivo_nombre": reg.archivo_nombre if reg else None,
+                "archivo_mime": reg.archivo_mime if reg else None,
+                "archivo_tamano": reg.archivo_tamano if reg else None,
+            })
 
     return {
         "datos": {
@@ -397,12 +406,21 @@ def eliminar_catequizando(
 def obtener_ficha_completa(
     id_cateq: int,
     db: Session = Depends(get_db),
-    _: models.Usuario = Depends(requerir_modulo("visualizador", "leer")),
+    usuario_actual: models.Usuario = Depends(requerir_modulo("visualizador", "leer")),
 ):
     alumno = db.query(models.Catequizando).filter(models.Catequizando.id_cateq == id_cateq).first()
     if not alumno:
         raise HTTPException(status_code=404, detail="Catequizando no encontrado.")
-    return _construir_ficha_completa(alumno, db)
+
+    permisos = calcular_permisos_efectivos(usuario_actual)
+    ver_tesoreria = "leer" in permisos.get("tesoreria", [])
+    ver_secretaria = "leer" in permisos.get("secretaria", [])
+    return _construir_ficha_completa(
+        alumno,
+        db,
+        incluir_pagos=ver_tesoreria,
+        incluir_documentos=ver_secretaria,
+    )
 
 
 @router.put("/api/v1/admin/catequizandos/asignar-masivo", tags=["Gestión de Catequizandos"])

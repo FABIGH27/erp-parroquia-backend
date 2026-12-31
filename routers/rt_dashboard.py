@@ -9,6 +9,7 @@ from database import get_db
 from routers.rt_deps import (
     _a_hora_peru,
     _ahora_utc_naive,
+    calcular_permisos_efectivos,
     obtener_anio_activo,
     obtener_usuario_actual,
     requerir_modulo,
@@ -22,9 +23,12 @@ router = APIRouter(dependencies=[Depends(obtener_usuario_actual)])
 def obtener_resumen_dashboard(
     anio: int | None = None,
     db: Session = Depends(get_db),
-    _: models.Usuario = Depends(requerir_modulo("resumen", "leer")),
+    usuario_actual: models.Usuario = Depends(requerir_modulo("resumen", "leer")),
 ):
     anio_obj = anio or obtener_anio_activo(db)
+    permisos = calcular_permisos_efectivos(usuario_actual)
+    ver_tesoreria = "leer" in permisos.get("tesoreria", [])
+    ver_secretaria = "leer" in permisos.get("secretaria", [])
 
     total_alumnos = db.query(func.count(models.Catequizando.id_cateq)).filter(
         models.Catequizando.anio_ciclo == anio_obj
@@ -32,37 +36,46 @@ def obtener_resumen_dashboard(
     total_asistencias = db.query(func.count(models.Asistencia.id_asis)).filter(
         models.Asistencia.anio_ciclo == anio_obj
     ).scalar() or 0
-    total_recaudado = db.query(func.sum(models.Pago.monto)).filter(
-        models.Pago.anio_ciclo == anio_obj
-    ).scalar() or 0
 
-    pagos_por_metodo = (
-        db.query(models.Pago.metodo_pago, func.sum(models.Pago.monto))
-        .filter(models.Pago.anio_ciclo == anio_obj)
-        .group_by(models.Pago.metodo_pago)
-        .all()
-    )
+    kpis: Dict[str, Any] = {
+        "total_catequizandos": total_alumnos,
+        "total_asistencias_registradas": total_asistencias,
+    }
+    recaudacion_por_metodo: Dict[str, float] = {}
+    estado_expedientes: Dict[str, int] = {}
 
-    expedientes_por_estado = (
-        db.query(models.Expediente.estado, func.count(models.Expediente.id_exp))
-        .filter(models.Expediente.anio_ciclo == anio_obj)
-        .group_by(models.Expediente.estado)
-        .all()
-    )
+    if ver_tesoreria:
+        total_recaudado = db.query(func.sum(models.Pago.monto)).filter(
+            models.Pago.anio_ciclo == anio_obj
+        ).scalar() or 0
+        kpis["total_recaudado"] = float(total_recaudado)
+
+        pagos_por_metodo = (
+            db.query(models.Pago.metodo_pago, func.sum(models.Pago.monto))
+            .filter(models.Pago.anio_ciclo == anio_obj)
+            .group_by(models.Pago.metodo_pago)
+            .all()
+        )
+        recaudacion_por_metodo = {
+            metodo: float(monto) for metodo, monto in pagos_por_metodo
+        }
+
+    if ver_secretaria:
+        expedientes_por_estado = (
+            db.query(models.Expediente.estado, func.count(models.Expediente.id_exp))
+            .filter(models.Expediente.anio_ciclo == anio_obj)
+            .group_by(models.Expediente.estado)
+            .all()
+        )
+        estado_expedientes = {
+            estado: cantidad for estado, cantidad in expedientes_por_estado
+        }
 
     return {
         "anio": anio_obj,
-        "kpis": {
-            "total_catequizandos": total_alumnos,
-            "total_asistencias_registradas": total_asistencias,
-            "total_recaudado": float(total_recaudado),
-        },
-        "recaudacion_por_metodo": {
-            metodo: float(monto) for metodo, monto in pagos_por_metodo
-        },
-        "estado_expedientes": {
-            estado: cantidad for estado, cantidad in expedientes_por_estado
-        },
+        "kpis": kpis,
+        "recaudacion_por_metodo": recaudacion_por_metodo,
+        "estado_expedientes": estado_expedientes,
     }
 
 
@@ -70,40 +83,49 @@ def obtener_resumen_dashboard(
 def obtener_alertas_dashboard(
     anio: int | None = None,
     db: Session = Depends(get_db),
-    _: models.Usuario = Depends(requerir_modulo("resumen", "leer")),
+    usuario_actual: models.Usuario = Depends(requerir_modulo("resumen", "leer")),
 ):
     anio_obj = anio or obtener_anio_activo(db)
+    permisos = calcular_permisos_efectivos(usuario_actual)
+    ver_tesoreria = "leer" in permisos.get("tesoreria", [])
+    ver_secretaria = "leer" in permisos.get("secretaria", [])
 
     jovenes = db.query(models.Catequizando).filter(
         models.Catequizando.anio_ciclo == anio_obj
     ).all()
-    conceptos = db.query(models.ConceptoPago).filter(
-        models.ConceptoPago.anio_ciclo == anio_obj
-    ).all()
-    docs_obligatorios = db.query(models.DocumentoRequisito).filter(
-        models.DocumentoRequisito.es_obligatorio == True
-    ).all()
 
-    pagos_agg = (
-        db.query(
-            models.Pago.id_cateq,
-            models.Pago.id_concepto,
-            func.sum(models.Pago.monto),
+    conceptos = []
+    mapa_pagos: Dict[tuple[int, int], float] = {}
+    if ver_tesoreria:
+        conceptos = db.query(models.ConceptoPago).filter(
+            models.ConceptoPago.anio_ciclo == anio_obj
+        ).all()
+        pagos_agg = (
+            db.query(
+                models.Pago.id_cateq,
+                models.Pago.id_concepto,
+                func.sum(models.Pago.monto),
+            )
+            .filter(models.Pago.anio_ciclo == anio_obj)
+            .group_by(models.Pago.id_cateq, models.Pago.id_concepto)
+            .all()
         )
-        .filter(models.Pago.anio_ciclo == anio_obj)
-        .group_by(models.Pago.id_cateq, models.Pago.id_concepto)
-        .all()
-    )
-    mapa_pagos = {(r[0], r[1]): float(r[2] or 0) for r in pagos_agg}
+        mapa_pagos = {(r[0], r[1]): float(r[2] or 0) for r in pagos_agg}
 
-    expedientes = db.query(
-        models.Expediente.id_cateq,
-        models.Expediente.id_doc,
-        models.Expediente.estado,
-    ).filter(
-        models.Expediente.anio_ciclo == anio_obj
-    ).all()
-    mapa_exp = {(r[0], r[1]): r[2] for r in expedientes}
+    docs_obligatorios = []
+    mapa_exp: Dict[tuple[int, int], str] = {}
+    if ver_secretaria:
+        docs_obligatorios = db.query(models.DocumentoRequisito).filter(
+            models.DocumentoRequisito.es_obligatorio == True
+        ).all()
+        expedientes = db.query(
+            models.Expediente.id_cateq,
+            models.Expediente.id_doc,
+            models.Expediente.estado,
+        ).filter(
+            models.Expediente.anio_ciclo == anio_obj
+        ).all()
+        mapa_exp = {(r[0], r[1]): r[2] for r in expedientes}
 
     asis_agg = (
         db.query(
@@ -124,32 +146,34 @@ def obtener_alertas_dashboard(
     for j in jovenes:
         nombre_completo = f"{j.nombres} {j.apellidos}"
 
-        for c in conceptos:
-            base = float(c.monto_base)
-            pagado = mapa_pagos.get((j.id_cateq, c.id_concepto), 0.0)
-            if pagado < base:
-                deudores.append({
-                    "DNI": j.dni,
-                    "Catequizando": nombre_completo,
-                    "Colegio": j.colegio or "Sin asignar",
-                    "Grupo": j.grupo or "Sin asignar",
-                    "Concepto": c.nombre_conc,
-                    "Monto Base (S/)": base,
-                    "Pagado (S/)": pagado,
-                    "Debe (S/)": round(base - pagado, 2),
-                })
+        if ver_tesoreria:
+            for c in conceptos:
+                base = float(c.monto_base)
+                pagado = mapa_pagos.get((j.id_cateq, c.id_concepto), 0.0)
+                if pagado < base:
+                    deudores.append({
+                        "DNI": j.dni,
+                        "Catequizando": nombre_completo,
+                        "Colegio": j.colegio or "Sin asignar",
+                        "Grupo": j.grupo or "Sin asignar",
+                        "Concepto": c.nombre_conc,
+                        "Monto Base (S/)": base,
+                        "Pagado (S/)": pagado,
+                        "Debe (S/)": round(base - pagado, 2),
+                    })
 
-        for d in docs_obligatorios:
-            estado = mapa_exp.get((j.id_cateq, d.id_doc), "Sin entregar")
-            if estado != "Entregado":
-                docs_pendientes.append({
-                    "DNI": j.dni,
-                    "Catequizando": nombre_completo,
-                    "Colegio": j.colegio or "Sin asignar",
-                    "Grupo": j.grupo or "Sin asignar",
-                    "Documento": d.nombre_doc,
-                    "Estado": estado,
-                })
+        if ver_secretaria:
+            for d in docs_obligatorios:
+                estado = mapa_exp.get((j.id_cateq, d.id_doc), "Sin entregar")
+                if estado != "Entregado":
+                    docs_pendientes.append({
+                        "DNI": j.dni,
+                        "Catequizando": nombre_completo,
+                        "Colegio": j.colegio or "Sin asignar",
+                        "Grupo": j.grupo or "Sin asignar",
+                        "Documento": d.nombre_doc,
+                        "Estado": estado,
+                    })
 
         cat = mapa_asis.get((j.id_cateq, "Catequesis"), 0)
         misas = mapa_asis.get((j.id_cateq, "Misa"), 0)
