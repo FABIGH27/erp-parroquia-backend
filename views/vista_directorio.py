@@ -284,15 +284,30 @@ def mostrar_directorio():
                     tiene_foto = bool(cat_p.get("tiene_foto_raw"))
                     foto_bloq = bool(cat_p.get("foto_bloqueada_raw"))
                     foto_tam = cat_p.get("foto_tamano_raw") or 0
+                    foto_usados = int(cat_p.get("foto_cambios_app_raw") or 0)
+                    foto_max = int(cat_p.get("foto_cambios_max_raw") or 2)
+                    foto_rest = (
+                        int(cat_p.get("foto_cambios_restantes_raw"))
+                        if cat_p.get("foto_cambios_restantes_raw") is not None
+                        else max(0, foto_max - foto_usados)
+                    )
                     tiene_apoderado = bool(
                         (cat_p.get("celular_apoderado_1_raw") or "").strip()
                         or (cat_p.get("celular_apoderado_2_raw") or "").strip()
                     )
 
-                    sp1, sp2, sp3 = st.columns(3)
+                    if foto_bloq:
+                        estado_app_lbl = "Bloqueada"
+                    elif foto_rest <= 0:
+                        estado_app_lbl = "Sin cupo"
+                    else:
+                        estado_app_lbl = "Habilitada"
+
+                    sp1, sp2, sp3, sp4 = st.columns(4)
                     sp1.metric("PIN del Portal", "Activo" if tiene_pin else "Sin activar")
                     sp2.metric("Foto de Perfil", f"Sí ({formatear_tamano(foto_tam)})" if tiene_foto else "Sin foto")
-                    sp3.metric("Subida desde App", "Bloqueada" if foto_bloq else "Habilitada")
+                    sp3.metric("Subida desde App", estado_app_lbl)
+                    sp4.metric("Subidas App", f"{foto_usados} / {foto_max}")
 
                     if not tiene_apoderado:
                         st.warning(
@@ -348,9 +363,9 @@ def mostrar_directorio():
                             st.markdown("**Control de foto desde la app**")
                             etq_toggle = "🔓 Habilitar subida de foto" if foto_bloq else "🚫 Bloquear subida de foto"
                             ayuda_toggle = (
-                                "Permite nuevamente que el catequizando cambie o elimine su foto."
+                                "Permite nuevamente que el catequizando use su cupo disponible en la app."
                                 if foto_bloq
-                                else "Impide que el catequizando suba, cambie o elimine su foto desde la app."
+                                else "Impide que el catequizando suba o cambie su foto desde la app aunque le quede cupo."
                             )
                             st.caption(ayuda_toggle)
                             if st.button(etq_toggle, key=f"btn_bloq_foto_{id_cp}"):
@@ -368,6 +383,54 @@ def mostrar_directorio():
                                     st.rerun()
                                 else:
                                     st.error(extraer_error_api(r_bf, "No se pudo actualizar el permiso de foto."))
+
+                        st.markdown("**Autorización de cambios de foto (Oficina)**")
+                        st.caption(
+                            f"Subidas usadas desde la app: **{foto_usados} / {foto_max}** • "
+                            f"Disponibles: **{foto_rest}** "
+                            "(1 foto inicial + 1 cambio permitido; las fotos subidas por oficina no consumen este cupo)."
+                        )
+                        sin_pendiente_aut = foto_usados == 0 and not foto_bloq
+                        au1, au2, _ = st.columns([1.6, 1.6, 1.8])
+                        if au1.button(
+                            "✅ Autorizar 1 cambio más",
+                            key=f"btn_aut1_foto_{id_cp}",
+                            disabled=sin_pendiente_aut,
+                        ):
+                            r_au = api_post(
+                                f"/api/v1/catequizandos/{id_cp}/foto-autorizar",
+                                json={"reiniciar": False},
+                                timeout=15,
+                            )
+                            if r_au.status_code == 200:
+                                st.cache_data.clear()
+                                st.session_state["flash_directorio"] = (
+                                    "success",
+                                    r_au.json().get("mensaje", "Cambio de foto autorizado."),
+                                )
+                                st.rerun()
+                            else:
+                                st.error(extraer_error_api(r_au, "No se pudo autorizar el cambio de foto."))
+
+                        if au2.button(
+                            f"🔄 Reiniciar contador (0/{foto_max})",
+                            key=f"btn_aut0_foto_{id_cp}",
+                            disabled=sin_pendiente_aut,
+                        ):
+                            r_ar = api_post(
+                                f"/api/v1/catequizandos/{id_cp}/foto-autorizar",
+                                json={"reiniciar": True},
+                                timeout=15,
+                            )
+                            if r_ar.status_code == 200:
+                                st.cache_data.clear()
+                                st.session_state["flash_directorio"] = (
+                                    "success",
+                                    r_ar.json().get("mensaje", "Contador de foto reiniciado."),
+                                )
+                                st.rerun()
+                            else:
+                                st.error(extraer_error_api(r_ar, "No se pudo reiniciar el contador de foto."))
 
                         st.markdown("**Subir, reemplazar o eliminar foto de perfil (máx. 5 MB)**")
                         ver_fp = st.session_state.get(f"ver_foto_up_{id_cp}", 0)
@@ -419,7 +482,7 @@ def mostrar_directorio():
                                         st.cache_data.clear()
                                         st.session_state["flash_directorio"] = (
                                             "success",
-                                            "Foto de perfil actualizada correctamente.",
+                                            "Foto de perfil actualizada correctamente (no consumió el cupo del joven).",
                                         )
                                         st.rerun()
                                     else:
@@ -430,7 +493,7 @@ def mostrar_directorio():
                         if tiene_foto:
                             with af2:
                                 conf_df = st.checkbox(
-                                    "Confirmar eliminación de foto",
+                                    "Confirmar eliminación de foto (no reinicia el cupo de la app)",
                                     key=f"chk_del_foto_{id_cp}",
                                 )
                                 if conf_df and st.button("🗑️ Eliminar foto de perfil", key=f"btn_del_foto_{id_cp}"):

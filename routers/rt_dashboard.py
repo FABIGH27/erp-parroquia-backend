@@ -250,6 +250,7 @@ def exportar_backup_completo(
                 "foto_mime": c.foto_mime,
                 "foto_tamano": c.foto_tamano,
                 "foto_bloqueada": bool(c.foto_bloqueada),
+                "foto_cambios_app": int(c.foto_cambios_app or 0),
             }
             for c in db.query(models.Catequizando).all()
         ],
@@ -414,6 +415,7 @@ def restaurar_backup_completo(
                     foto_mime=c.get("foto_mime"),
                     foto_tamano=c.get("foto_tamano"),
                     foto_bloqueada=bool(c.get("foto_bloqueada", False)),
+                    foto_cambios_app=int(c.get("foto_cambios_app") or 0),
                 ))
                 c_cat += 1
         db.flush()

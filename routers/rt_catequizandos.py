@@ -28,10 +28,16 @@ from utils_r2 import (
 router = APIRouter()
 
 MODULOS_LECTURA_PADRON = {"directorio", "visualizador", "tesoreria", "secretaria", "grupos"}
+# 1 subida inicial + 1 cambio permitido desde la APK de catequizandos
+MAX_SUBIDAS_FOTO_APP = 2
 
 
 class FotoBloqueoUpdate(BaseModel):
     bloqueada: bool
+
+
+class FotoAutorizarUpdate(BaseModel):
+    reiniciar: bool = False
 
 
 def _requerir_lectura_padron(
@@ -187,6 +193,7 @@ def _construir_ficha_completa(
                 "archivo_tamano": reg.archivo_tamano if reg else None,
             })
 
+    cambios_app = int(alumno.foto_cambios_app or 0)
     return {
         "datos": {
             "ID": alumno.id_cateq,
@@ -205,6 +212,9 @@ def _construir_ficha_completa(
             "tiene_foto": bool(alumno.foto_key),
             "foto_bloqueada": bool(alumno.foto_bloqueada),
             "foto_tamano": int(alumno.foto_tamano or 0) if alumno.foto_key else None,
+            "foto_cambios_app": cambios_app,
+            "foto_cambios_max": MAX_SUBIDAS_FOTO_APP,
+            "foto_cambios_restantes": max(0, MAX_SUBIDAS_FOTO_APP - cambios_app),
         },
         "asistencias": asistencias_lista,
         "pagos": {
@@ -293,6 +303,7 @@ def listar_catequizandos(
         cat = mapa_asis.get((j.id_cateq, "Catequesis"), 0)
         misas = mapa_asis.get((j.id_cateq, "Misa"), 0)
         acts = mapa_asis.get((j.id_cateq, "Actividad Parroquial"), 0)
+        cambios_app = int(j.foto_cambios_app or 0)
 
         resultado.append({
             "ID": j.id_cateq,
@@ -319,6 +330,9 @@ def listar_catequizandos(
             "tiene_foto_raw": bool(j.foto_key),
             "foto_bloqueada_raw": bool(j.foto_bloqueada),
             "foto_tamano_raw": int(j.foto_tamano or 0) if j.foto_key else 0,
+            "foto_cambios_app_raw": cambios_app,
+            "foto_cambios_max_raw": MAX_SUBIDAS_FOTO_APP,
+            "foto_cambios_restantes_raw": max(0, MAX_SUBIDAS_FOTO_APP - cambios_app),
         })
     return resultado
 
@@ -536,6 +550,7 @@ def subir_foto_catequizando_staff(
         alumno.foto_nombre = nombre_limpio
         alumno.foto_mime = mime_real
         alumno.foto_tamano = len(contenido)
+        # La oficina no consume el cupo de cambios del catequizando en la app
         db.commit()
         db.refresh(alumno)
     except Exception:
@@ -613,6 +628,56 @@ def actualizar_bloqueo_foto_catequizando(
     return {
         "mensaje": f"La subida de foto desde la app quedó {estado_txt}.",
         "foto_bloqueada": alumno.foto_bloqueada,
+    }
+
+
+@router.post("/api/v1/catequizandos/{id_cateq}/foto-autorizar", tags=["Gestión de Catequizandos"])
+def autorizar_cambio_foto_catequizando(
+    id_cateq: int,
+    datos: FotoAutorizarUpdate,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_modulo("directorio", "escribir")),
+):
+    alumno = db.query(models.Catequizando).filter(models.Catequizando.id_cateq == id_cateq).first()
+    if not alumno:
+        raise HTTPException(status_code=404, detail="Catequizando no encontrado.")
+
+    anio_actual = obtener_anio_activo(db)
+    if alumno.anio_ciclo != anio_actual:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Este catequizando pertenece a la promoción {alumno.anio_ciclo} (histórica). "
+                f"Cambia el Año Operativo a {alumno.anio_ciclo} para autorizar cambios de foto."
+            ),
+        )
+
+    actual = int(alumno.foto_cambios_app or 0)
+    if datos.reiniciar:
+        alumno.foto_cambios_app = 0
+        alumno.foto_bloqueada = False
+        msg = (
+            f"Contador reiniciado (0/{MAX_SUBIDAS_FOTO_APP}) y subida habilitada para "
+            f"{alumno.nombres} {alumno.apellidos}."
+        )
+    else:
+        # Autoriza 1 cambio adicional desde la app (y desbloquea si estaba bloqueado)
+        alumno.foto_cambios_app = max(0, min(actual - 1, MAX_SUBIDAS_FOTO_APP - 1))
+        alumno.foto_bloqueada = False
+        restantes = MAX_SUBIDAS_FOTO_APP - alumno.foto_cambios_app
+        msg = (
+            f"Cambio autorizado para {alumno.nombres} {alumno.apellidos}. "
+            f"Ahora tiene {restantes} subida(s) disponible(s) desde la app ({alumno.foto_cambios_app}/{MAX_SUBIDAS_FOTO_APP})."
+        )
+
+    db.commit()
+    db.refresh(alumno)
+    return {
+        "mensaje": msg,
+        "foto_bloqueada": bool(alumno.foto_bloqueada),
+        "foto_cambios_app": int(alumno.foto_cambios_app or 0),
+        "foto_cambios_max": MAX_SUBIDAS_FOTO_APP,
+        "foto_cambios_restantes": max(0, MAX_SUBIDAS_FOTO_APP - int(alumno.foto_cambios_app or 0)),
     }
 
 

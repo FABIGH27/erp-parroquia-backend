@@ -93,8 +93,23 @@ def mostrar_visualizador():
     with col_cab:
         st.subheader(f"👤 {datos['Nombres']} {datos['Apellidos']}")
         pin_lbl = "Activo" if datos.get("tiene_pin") else "Sin activar"
-        foto_bloq_lbl = "Bloqueada" if datos.get("foto_bloqueada") else "Habilitada"
-        st.caption(f"PIN App Portal: **{pin_lbl}** • Subida de foto desde App: **{foto_bloq_lbl}**")
+        foto_usados = int(datos.get("foto_cambios_app") or 0)
+        foto_max = int(datos.get("foto_cambios_max") or 2)
+        foto_rest = (
+            int(datos.get("foto_cambios_restantes"))
+            if datos.get("foto_cambios_restantes") is not None
+            else max(0, foto_max - foto_usados)
+        )
+        if datos.get("foto_bloqueada"):
+            foto_est_lbl = "Bloqueada por oficina"
+        elif foto_rest <= 0:
+            foto_est_lbl = "Sin cupo (autorizar en oficina)"
+        else:
+            foto_est_lbl = "Habilitada"
+        st.caption(
+            f"PIN App Portal: **{pin_lbl}** • Foto desde App: **{foto_est_lbl}** "
+            f"(subidas usadas: **{foto_usados} / {foto_max}**)"
+        )
 
         d1, d2, d3, d4 = st.columns(4)
         d1.markdown(f"**DNI:** {datos['DNI']}\n\n**QR Token:** `{datos['QR Token']}`")

@@ -1,6 +1,6 @@
 -- ==============================================================================
--- ESQUEMA EN PRODUCCIÓN (erp_parroquia - TiDB Cloud / 12 tablas, 104 columnas)
--- Sincronizado con models.py, Cloudflare R2, observacion, portal PIN/foto, TMP-* y UNIQUE.
+-- ESQUEMA EN PRODUCCIÓN (erp_parroquia - TiDB Cloud / 12 tablas, 105 columnas)
+-- Sincronizado con models.py, Cloudflare R2, observacion, portal PIN/foto/cuota, TMP-* y UNIQUE.
 -- ==============================================================================
 CREATE DATABASE IF NOT EXISTS erp_parroquia
     CHARACTER SET utf8mb4
@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS catequizandos (
     foto_mime VARCHAR(80) NULL,
     foto_tamano INT NULL,
     foto_bloqueada TINYINT(1) NOT NULL DEFAULT 0,
+    foto_cambios_app INT NOT NULL DEFAULT 0,
     UNIQUE KEY uq_cateq_dni_anio (dni, anio_ciclo),
     UNIQUE KEY uq_cateq_qr_anio (qr_token, anio_ciclo),
     INDEX ix_catequizandos_anio_ciclo (anio_ciclo)

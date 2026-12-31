@@ -72,6 +72,7 @@ class Catequizando(Base):
     foto_mime = Column(String(80), nullable=True)
     foto_tamano = Column(Integer, nullable=True)
     foto_bloqueada = Column(Boolean, default=False, nullable=False)
+    foto_cambios_app = Column(Integer, default=0, nullable=False)
 
 
 class Asistencia(Base):

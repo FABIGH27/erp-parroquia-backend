@@ -47,6 +47,7 @@ with engine.connect() as conn:
         "ALTER TABLE catequizandos ADD COLUMN foto_mime VARCHAR(80) NULL",
         "ALTER TABLE catequizandos ADD COLUMN foto_tamano INT NULL",
         "ALTER TABLE catequizandos ADD COLUMN foto_bloqueada TINYINT(1) NOT NULL DEFAULT 0",
+        "ALTER TABLE catequizandos ADD COLUMN foto_cambios_app INT NOT NULL DEFAULT 0",
         "ALTER TABLE asistencias ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
         "ALTER TABLE conceptos_pago ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
         "ALTER TABLE pagos ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
@@ -59,6 +60,15 @@ with engine.connect() as conn:
         try:
             conn.execute(text(sql))
             conn.commit()
+            if "ADD COLUMN foto_cambios_app " in sql:
+                # Si ya había fotos subidas antes de esta migración, cuenta como su subida inicial (1 de 2)
+                conn.execute(
+                    text(
+                        "UPDATE catequizandos SET foto_cambios_app = 1 "
+                        "WHERE foto_key IS NOT NULL AND foto_cambios_app = 0"
+                    )
+                )
+                conn.commit()
         except Exception:
             try:
                 conn.rollback()

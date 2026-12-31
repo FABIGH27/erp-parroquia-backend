@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 import models
 import security
 from database import get_db
-from routers.rt_catequizandos import _construir_ficha_completa
+from routers.rt_catequizandos import MAX_SUBIDAS_FOTO_APP, _construir_ficha_completa
 from routers.rt_deps import obtener_anio_activo
 from utils_r2 import (
     MAX_ARCHIVO_BYTES,
@@ -128,9 +128,13 @@ def _construir_ficha_portal(alumno: models.Catequizando, db: Session) -> dict:
     ficha = _construir_ficha_completa(alumno, db, incluir_pagos=True, incluir_documentos=True)
     for campo_privado in ("Celular Joven", "Apoderado 1", "Apoderado 2"):
         ficha["datos"].pop(campo_privado, None)
+    usados = int(alumno.foto_cambios_app or 0)
     ficha["datos"]["tiene_foto"] = bool(alumno.foto_key)
     ficha["datos"]["foto_bloqueada"] = bool(alumno.foto_bloqueada)
     ficha["datos"]["foto_tamano"] = int(alumno.foto_tamano or 0) if alumno.foto_key else None
+    ficha["datos"]["foto_cambios_app"] = usados
+    ficha["datos"]["foto_cambios_max"] = MAX_SUBIDAS_FOTO_APP
+    ficha["datos"]["foto_cambios_restantes"] = max(0, MAX_SUBIDAS_FOTO_APP - usados)
     for a in ficha.get("asistencias", []):
         a.pop("registrado_por", None)
     for p in ficha.get("pagos", {}).get("historial", []):
@@ -401,7 +405,17 @@ def subir_mi_foto_portal(
     if alumno.foto_bloqueada:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="La actualización de tu foto fue restringida por Secretaría. Consulta con tu coordinador.",
+            detail="La actualización de tu foto fue restringida por Secretaría. Acércate a la oficina.",
+        )
+
+    usados_actual = int(alumno.foto_cambios_app or 0)
+    if usados_actual >= MAX_SUBIDAS_FOTO_APP:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Ya usaste tus 2 subidas permitidas desde la app (tu foto inicial y 1 cambio). "
+                "Para cambiarla por tercera vez, acércate a la oficina de Secretaría para que te autoricen."
+            ),
         )
 
     anio_actual = obtener_anio_activo(db)
@@ -423,12 +437,38 @@ def subir_mi_foto_portal(
 
     subir_objeto_r2(nueva_key, contenido, mime_real)
     try:
-        alumno.foto_key = nueva_key
-        alumno.foto_nombre = nombre_limpio
-        alumno.foto_mime = mime_real
-        alumno.foto_tamano = len(contenido)
+        filas = (
+            db.query(models.Catequizando)
+            .filter(
+                models.Catequizando.id_cateq == alumno.id_cateq,
+                models.Catequizando.foto_bloqueada == False,
+                models.Catequizando.foto_cambios_app < MAX_SUBIDAS_FOTO_APP,
+            )
+            .update(
+                {
+                    models.Catequizando.foto_key: nueva_key,
+                    models.Catequizando.foto_nombre: nombre_limpio,
+                    models.Catequizando.foto_mime: mime_real,
+                    models.Catequizando.foto_tamano: len(contenido),
+                    models.Catequizando.foto_cambios_app: models.Catequizando.foto_cambios_app + 1,
+                },
+                synchronize_session=False,
+            )
+        )
+        if filas == 0:
+            db.rollback()
+            eliminar_objeto_r2(nueva_key)
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "No se pudo actualizar tu foto porque ya alcanzaste el límite permitido "
+                    "o fue restringida por Secretaría. Acércate a la oficina."
+                ),
+            )
         db.commit()
         db.refresh(alumno)
+    except HTTPException:
+        raise
     except Exception:
         db.rollback()
         eliminar_objeto_r2(nueva_key)
@@ -437,10 +477,26 @@ def subir_mi_foto_portal(
     if key_anterior and key_anterior != nueva_key:
         eliminar_objeto_r2(key_anterior)
 
+    usados_nuevo = int(alumno.foto_cambios_app or 0)
+    restantes = max(0, MAX_SUBIDAS_FOTO_APP - usados_nuevo)
+    if restantes > 0:
+        msg = (
+            f"Foto guardada correctamente. Ya puedes descargar tu carnet. "
+            f"Te queda {restantes} cambio disponible desde la app."
+        )
+    else:
+        msg = (
+            "Foto actualizada correctamente. Ya usaste tu único cambio permitido; "
+            "si necesitas cambiarla otra vez, acércate a la oficina de Secretaría."
+        )
+
     return {
-        "mensaje": "Foto de perfil actualizada correctamente.",
+        "mensaje": msg,
         "tiene_foto": True,
         "foto_tamano": alumno.foto_tamano,
+        "foto_cambios_app": usados_nuevo,
+        "foto_cambios_max": MAX_SUBIDAS_FOTO_APP,
+        "foto_cambios_restantes": restantes,
     }
 
 
@@ -460,21 +516,12 @@ def ver_mi_foto_portal(
 
 @router.delete("/api/v1/portal/mi-foto")
 def eliminar_mi_foto_portal(
-    alumno: models.Catequizando = Depends(obtener_catequizando_portal),
-    db: Session = Depends(get_db),
+    _: models.Catequizando = Depends(obtener_catequizando_portal),
 ):
-    if alumno.foto_bloqueada:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="La gestión de tu foto fue restringida por Secretaría. Consulta con tu coordinador.",
-        )
-    if not alumno.foto_key:
-        raise HTTPException(status_code=404, detail="No tienes una foto de perfil cargada.")
-    key_anterior = alumno.foto_key
-    alumno.foto_key = None
-    alumno.foto_nombre = None
-    alumno.foto_mime = None
-    alumno.foto_tamano = None
-    db.commit()
-    eliminar_objeto_r2(key_anterior)
-    return {"mensaje": "Foto de perfil eliminada correctamente."}
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=(
+            "No es posible eliminar tu foto desde la app. "
+            "Si necesitas cambiarla o retirarla, acércate a la oficina de Secretaría."
+        ),
+    )
