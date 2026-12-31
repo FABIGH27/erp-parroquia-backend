@@ -1,5 +1,32 @@
+# Entornos virtuales y caché Python
 .venv/
 venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*.pyd
+
+# Secretos y variables de entorno
 .env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# IDEs y sistema operativo
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log
+
+# Respaldos locales y archivos con datos sensibles
+backup_erp_parroquia_*.json
+respaldo_erp_parroquia_*.xlsx
+*.bak
+
+# Exportaciones y carnets generados localmente
+Carnet_*.pdf
+Carnets_QR_*.pdf
+QR_*.png
+reporte_*.xlsx
+reporte_*.pdf
+plantilla_*.xlsx
