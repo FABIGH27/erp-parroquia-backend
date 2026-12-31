@@ -1,9 +1,17 @@
+import html
 import requests
 import streamlit as st
 
 st.set_page_config(page_title="ERP Parroquia - Confirmación", layout="wide")
 
-from utils.api import API_URL, ahora_peru, api_get
+from utils.api import (
+    API_URL,
+    ahora_peru,
+    api_get,
+    api_post,
+    api_put,
+    extraer_error_api,
+)
 from utils.estilos import _img_b64, aplicar_estilo_franciscano
 from views.vista_resumen import mostrar_resumen
 from views.vista_visualizador import mostrar_visualizador
@@ -46,9 +54,20 @@ ALIAS_ROLES = {
     "vocal": "vocal",
 }
 
-# Respaldo alineado con rt_deps.PERMISOS_MATRIZ (si aún no está desplegado el login nuevo)
+# Respaldo alineado con rt_deps.PERMISOS_MATRIZ (si aún no responde con permisos en el login)
 PERMISOS_FALLBACK = {
-    "administrador": {slug: ["leer", "escribir", "eliminar"] for slug, _, _ in MODULOS_ORDEN},
+    "administrador": {
+        "resumen": ["leer"],
+        "visualizador": ["leer"],
+        "directorio": ["leer", "escribir", "eliminar"],
+        "asistencias": ["leer", "escribir", "eliminar"],
+        "tesoreria": ["leer", "escribir", "eliminar"],
+        "secretaria": ["leer", "escribir", "eliminar"],
+        "grupos": ["leer", "escribir"],
+        "accesos": ["leer", "escribir"],
+        "usuarios": ["leer", "escribir", "eliminar"],
+        "respaldos": ["leer", "escribir"],
+    },
     "coordinador": {
         "resumen": ["leer"],
         "visualizador": ["leer"],
@@ -85,25 +104,19 @@ PERMISOS_FALLBACK = {
 }
 
 
-def _auth_headers() -> dict:
-    token = st.session_state.get("access_token", "")
-    return {"Authorization": f"Bearer {token}"} if token else {}
-
-
-def _extraer_error_resp(resp, fallback: str) -> str:
-    try:
-        return resp.json().get("detail", fallback)
-    except Exception:
-        return resp.text or fallback
-
-
 def _limpiar_sesion():
-    for clave in [
+    claves_fijas = [
         "admin_logueado", "admin_info", "admin_rol", "rol_clave", "nivel_acceso",
         "admin_id", "access_token", "base_access_token", "permisos", "base_permisos",
         "tmp_info", "acceso_temporal", "anio_seleccionado", "anio_activo", "modulo_actual",
-    ]:
+        "ficha_id_actual", "dnis_directorio_filtrados", "r2_links_activos",
+        "ultimo_codigo_srv", "ultima_clave_tmp", "flash_dashboard",
+    ]
+    for clave in claves_fijas:
         st.session_state.pop(clave, None)
+    for clave in list(st.session_state.keys()):
+        if clave.startswith("flash_"):
+            st.session_state.pop(clave, None)
 
 
 # Estado de sesión inicial
@@ -144,42 +157,55 @@ if not st.session_state["admin_logueado"]:
         )
 
         with st.form("login_general_form"):
-            dni_input = st.text_input("DNI de Usuario")
+            dni_input = st.text_input("DNI de Usuario", max_chars=8)
             pass_input = st.text_input("Contraseña", type="password")
             btn_ingresar = st.form_submit_button("Ingresar al Sistema", use_container_width=True)
 
             if btn_ingresar:
-                try:
-                    resp = requests.post(
-                        f"{API_URL}/api/v1/admin/login",
-                        json={"dni": dni_input.strip(), "password": pass_input},
-                        timeout=15,
-                    )
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        rol_raw = data.get("rol", "")
-                        rol_clave = data.get("rol_clave") or ALIAS_ROLES.get(rol_raw.strip().lower(), rol_raw.strip().lower())
-                        permisos = data.get("permisos") or PERMISOS_FALLBACK.get(rol_clave, {"resumen": ["leer"]})
-                        token = data.get("access_token", "")
+                dni_limpio = dni_input.strip()
+                if not dni_limpio or not pass_input:
+                    st.warning("Ingresa tu DNI y tu contraseña.")
+                else:
+                    try:
+                        resp = requests.post(
+                            f"{API_URL}/api/v1/admin/login",
+                            json={"dni": dni_limpio, "password": pass_input},
+                            timeout=20,
+                        )
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            rol_raw = data.get("rol", "")
+                            rol_clave = data.get("rol_clave") or ALIAS_ROLES.get(
+                                rol_raw.strip().lower(), rol_raw.strip().lower()
+                            )
+                            permisos = data.get("permisos") or PERMISOS_FALLBACK.get(
+                                rol_clave, {"resumen": ["leer"]}
+                            )
+                            token = data.get("access_token", "")
 
-                        st.session_state["admin_logueado"] = True
-                        st.session_state["admin_info"] = f"{data['usuario']} ({rol_raw})"
-                        st.session_state["admin_rol"] = rol_raw
-                        st.session_state["rol_clave"] = rol_clave
-                        st.session_state["nivel_acceso"] = data.get("nivel_acceso", 99)
-                        st.session_state["admin_id"] = data.get("id_usuario")
-                        st.session_state["access_token"] = token
-                        st.session_state["base_access_token"] = token
-                        st.session_state["permisos"] = permisos
-                        st.session_state["base_permisos"] = permisos
-                        st.session_state["tmp_info"] = None
-                        st.session_state["acceso_temporal"] = False
-                        st.cache_data.clear()
-                        st.rerun()
-                    else:
-                        st.error(_extraer_error_resp(resp, "Credenciales inválidas."))
-                except Exception as e:
-                    st.error(f"Error de conexión con la API: {e}")
+                            st.session_state["admin_logueado"] = True
+                            st.session_state["admin_info"] = f"{data['usuario']} ({rol_raw})"
+                            st.session_state["admin_rol"] = rol_raw
+                            st.session_state["rol_clave"] = rol_clave
+                            st.session_state["nivel_acceso"] = data.get("nivel_acceso", 99)
+                            st.session_state["admin_id"] = data.get("id_usuario")
+                            st.session_state["access_token"] = token
+                            st.session_state["base_access_token"] = token
+                            st.session_state["permisos"] = permisos
+                            st.session_state["base_permisos"] = permisos
+                            st.session_state["tmp_info"] = None
+                            st.session_state["acceso_temporal"] = False
+                            st.cache_data.clear()
+                            st.rerun()
+                        else:
+                            st.error(extraer_error_api(resp, "DNI o contraseña incorrectos."))
+                    except Exception as exc:
+                        st.error(
+                            extraer_error_api(
+                                exc,
+                                "No se pudo conectar con el servidor. Espera unos segundos e intenta nuevamente.",
+                            )
+                        )
 
     st.stop()
 
@@ -203,10 +229,11 @@ if b64_tau:
 else:
     st.sidebar.title("⛪ ERP Parroquia")
 
+admin_info_seguro = html.escape(str(st.session_state["admin_info"]))
 st.sidebar.markdown(
     f'<div style="background-color:#3E2C22; border:1px solid #9C6644; border-radius:12px; '
     f'padding:10px 14px; color:#F5EFE6; font-weight:600; font-size:0.95rem; margin-bottom:12px;">'
-    f'👤 {st.session_state["admin_info"]}</div>',
+    f'👤 {admin_info_seguro}</div>',
     unsafe_allow_html=True,
 )
 
@@ -214,7 +241,9 @@ rol_clave = st.session_state.get("rol_clave") or ALIAS_ROLES.get(
     st.session_state.get("admin_rol", "").strip().lower(), ""
 )
 es_super_admin = rol_clave == "administrador"
-permisos_actuales = st.session_state.get("permisos") or PERMISOS_FALLBACK.get(rol_clave, {"resumen": ["leer"]})
+permisos_actuales = st.session_state.get("permisos") or PERMISOS_FALLBACK.get(
+    rol_clave, {"resumen": ["leer"]}
+)
 
 # =========================================================
 # SELECTOR MULTI-AÑO (PROMOCIÓN)
@@ -240,6 +269,8 @@ anio_elegido = st.sidebar.selectbox(
 
 if anio_elegido != st.session_state["anio_seleccionado"]:
     st.session_state["anio_seleccionado"] = anio_elegido
+    st.session_state.pop("ficha_id_actual", None)
+    st.session_state.pop("dnis_directorio_filtrados", None)
     st.cache_data.clear()
     st.rerun()
 
@@ -287,30 +318,40 @@ if es_super_admin:
                 disabled=(texto_conf.strip().upper() != frase_esperada),
             ):
                 try:
-                    r_anio = requests.put(
-                        f"{API_URL}/api/v1/admin/anio-activo",
+                    r_anio = api_put(
+                        "/api/v1/admin/anio-activo",
                         json={
                             "anio": int(nuevo_anio),
                             "confirmacion": texto_conf.strip().upper(),
                         },
-                        headers=_auth_headers(),
                         timeout=15,
                     )
                     if r_anio.status_code == 200:
                         res = r_anio.json()
                         st.session_state["anio_seleccionado"] = int(nuevo_anio)
+                        st.session_state.pop("ultimo_codigo_srv", None)
+                        st.session_state.pop("ficha_id_actual", None)
+                        st.session_state.pop("dnis_directorio_filtrados", None)
                         st.cache_data.clear()
                         detalle_apk = (
                             f" (códigos APK revocados: {res['codigos_apk_revocados']})"
                             if "codigos_apk_revocados" in res
                             else f" (códigos APK activos de otro año: {res.get('codigos_apk_activos_otro_anio', 0)})"
                         )
-                        st.success(f"Año operativo cambiado a {int(nuevo_anio)}{detalle_apk}.")
+                        st.session_state["flash_dashboard"] = (
+                            "success",
+                            f"Año operativo cambiado a {int(nuevo_anio)}{detalle_apk}.",
+                        )
                         st.rerun()
                     else:
-                        st.error(_extraer_error_resp(r_anio, "No se pudo cambiar el año."))
-                except Exception as e:
-                    st.error(f"Error de conexión: {e}")
+                        st.error(extraer_error_api(r_anio, "No se pudo cambiar el año operativo."))
+                except Exception as exc:
+                    st.error(
+                        extraer_error_api(
+                            exc,
+                            "No se pudo conectar con el servidor para cambiar el año.",
+                        )
+                    )
         else:
             st.caption(f"Actualmente operando en **{anio_activo_srv}**.")
 
@@ -336,8 +377,9 @@ if not es_super_admin:
     tmp_info = st.session_state.get("tmp_info")
     if st.session_state.get("acceso_temporal") and tmp_info:
         modo_lbl = "Solo lectura" if tmp_info.get("tmp_solo_lectura", True) else "Lectura y registro"
-        mods_lbl = ", ".join(tmp_info.get("tmp_modulos", [])) or "-"
-        codigo_lbl = tmp_info.get("tmp_codigo") or "-"
+        mods_lbl = html.escape(", ".join(tmp_info.get("tmp_modulos", [])) or "-")
+        codigo_lbl = html.escape(str(tmp_info.get("tmp_codigo") or "-"))
+        expira_lbl = html.escape(str(tmp_info.get("tmp_expira_peru", "-")))
         st.sidebar.markdown(
             f'<div style="background-color:#2F3A32; border:1px solid #7CA982; '
             f'border-left:4px solid #A3C9A8; border-radius:10px; padding:10px 12px; '
@@ -345,7 +387,7 @@ if not es_super_admin:
             f'🔓 <strong>Clave temporal {codigo_lbl}</strong><br>'
             f'Módulos: <code>{mods_lbl}</code><br>'
             f'Modo: <strong>{modo_lbl}</strong><br>'
-            f'Expira: {tmp_info.get("tmp_expira_peru", "-")}'
+            f'Expira: {expira_lbl}'
             f'</div>',
             unsafe_allow_html=True,
         )
@@ -360,32 +402,43 @@ if not es_super_admin:
         with st.sidebar.expander("🔑 ¿Tienes clave temporal?"):
             clave_ingresada = st.text_input("Código temporal", placeholder="Ej: TMP-A1B2C3")
             if st.button("Desbloquear módulos", use_container_width=True):
-                try:
-                    r = requests.post(
-                        f"{API_URL}/api/v1/admin/validar-clave-temporal",
-                        json={"codigo": clave_ingresada.strip().upper()},
-                        headers=_auth_headers(),
-                        timeout=15,
-                    )
-                    if r.status_code == 200:
-                        data_tmp = r.json()
-                        if not data_tmp.get("access_token") or not data_tmp.get("tmp_codigo"):
-                            st.error(
-                                "El servidor respondió con un formato antiguo de clave temporal. "
-                                "Verifica que el último deploy de `routers/rt_auth.py` en Render esté en Live."
-                            )
+                codigo_tmp = clave_ingresada.strip().upper()
+                if not codigo_tmp:
+                    st.warning("Ingresa tu código temporal.")
+                else:
+                    try:
+                        r = api_post(
+                            "/api/v1/admin/validar-clave-temporal",
+                            json={"codigo": codigo_tmp},
+                            timeout=15,
+                        )
+                        if r.status_code == 200:
+                            data_tmp = r.json()
+                            if not data_tmp.get("access_token") or not data_tmp.get("tmp_codigo"):
+                                st.error(
+                                    "El servidor respondió con un formato antiguo de clave temporal. "
+                                    "Verifica que el último deploy de `routers/rt_auth.py` en Render esté en Live."
+                                )
+                            else:
+                                st.session_state["access_token"] = data_tmp["access_token"]
+                                st.session_state["permisos"] = data_tmp.get("permisos", permisos_actuales)
+                                st.session_state["tmp_info"] = data_tmp
+                                st.session_state["acceso_temporal"] = True
+                                st.cache_data.clear()
+                                st.session_state["flash_dashboard"] = (
+                                    "success",
+                                    data_tmp.get("mensaje", "Acceso temporal activado."),
+                                )
+                                st.rerun()
                         else:
-                            st.session_state["access_token"] = data_tmp["access_token"]
-                            st.session_state["permisos"] = data_tmp.get("permisos", permisos_actuales)
-                            st.session_state["tmp_info"] = data_tmp
-                            st.session_state["acceso_temporal"] = True
-                            st.cache_data.clear()
-                            st.success(data_tmp.get("mensaje", "Acceso temporal activado."))
-                            st.rerun()
-                    else:
-                        st.error(_extraer_error_resp(r, "Clave inválida."))
-                except Exception as e:
-                    st.error(f"Error de conexión: {e}")
+                            st.error(extraer_error_api(r, "La clave temporal no es válida o ya expiró."))
+                    except Exception as exc:
+                        st.error(
+                            extraer_error_api(
+                                exc,
+                                "No se pudo conectar con el servidor para validar la clave.",
+                            )
+                        )
 
 if st.sidebar.button("🔄 Actualizar datos", use_container_width=True):
     st.cache_data.clear()
@@ -396,6 +449,17 @@ if st.sidebar.button("🚪 Cerrar sesión", use_container_width=True):
     _limpiar_sesion()
     st.cache_data.clear()
     st.rerun()
+
+# Notificación persistente tras st.rerun()
+flash_dash = st.session_state.pop("flash_dashboard", None)
+if flash_dash:
+    nivel, texto = flash_dash
+    if nivel == "success":
+        st.success(texto)
+    elif nivel == "warning":
+        st.warning(texto)
+    else:
+        st.error(texto)
 
 # Aviso visual de solo lectura si el rol/clave actual no tiene permiso de escritura en este módulo
 if slug_actual not in {"resumen", "visualizador"} and "escribir" not in permisos_actuales.get(slug_actual, []):

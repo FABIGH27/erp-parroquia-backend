@@ -1,7 +1,7 @@
+import html
 from io import BytesIO
 import pandas as pd
 import qrcode
-import requests
 import streamlit as st
 
 st.set_page_config(
@@ -10,7 +10,7 @@ st.set_page_config(
     layout="centered",
 )
 
-from utils.api import API_URL
+from utils.api import API_URL, extraer_error_api, get_http_session
 from utils.estilos import _img_b64, aplicar_estilo_franciscano
 
 aplicar_estilo_franciscano()
@@ -52,7 +52,7 @@ if not st.session_state["ficha_joven"]:
         unsafe_allow_html=True,
     )
 
-    with st.form("form_portal_dni"):
+    with st.form("form_portal_dni", clear_on_submit=False):
         dni_in = st.text_input(
             "Número de DNI (8 dígitos)",
             max_chars=8,
@@ -67,14 +67,27 @@ if not st.session_state["ficha_joven"]:
             else:
                 with st.spinner("Buscando tu ficha..."):
                     try:
-                        r = requests.get(f"{API_URL}/api/v1/portal/consulta/{dni_limpio}", timeout=20)
+                        r = get_http_session().get(
+                            f"{API_URL}/api/v1/portal/consulta/{dni_limpio}",
+                            timeout=20,
+                        )
                         if r.status_code == 200:
                             st.session_state["ficha_joven"] = r.json()
                             st.rerun()
                         else:
-                            st.error(r.json().get("detail", "No se encontró el DNI."))
-                    except Exception:
-                        st.error("No se pudo conectar con el servidor. Intenta nuevamente en unos segundos.")
+                            st.error(
+                                extraer_error_api(
+                                    r,
+                                    "No encontramos un catequizando registrado con ese DNI.",
+                                )
+                            )
+                    except Exception as exc:
+                        st.error(
+                            extraer_error_api(
+                                exc,
+                                "No se pudo conectar con el servidor. Intenta nuevamente en unos segundos.",
+                            )
+                        )
 
     st.stop()
 
@@ -87,14 +100,18 @@ asistencias = ficha.get("asistencias", [])
 pagos_resumen = ficha.get("pagos", {}).get("resumen", [])
 pagos_historial = ficha.get("pagos", {}).get("historial", [])
 documentos = ficha.get("documentos", [])
-anio_ciclo = ficha.get("anio_ciclo", 2026)
+anio_ciclo = ficha.get("anio_ciclo") or "-"
 
 # Encabezado con nombre y botón de salida
+nombre_seguro = html.escape(f"{datos.get('Nombres', '')} {datos.get('Apellidos', '')}".strip())
+dni_seguro = html.escape(str(datos.get("DNI", "-")))
+anio_seguro = html.escape(str(anio_ciclo))
+
 col_tit, col_salir = st.columns([4, 1.3])
 with col_tit:
     st.markdown(
-        f"<h2 style='margin:0; color:#2E2018;'>👋 {datos.get('Nombres', '')} {datos.get('Apellidos', '')}</h2>"
-        f"<p style='margin:2px 0 0 0; color:#7A5C48;'>Promoción {anio_ciclo} • DNI: {datos.get('DNI', '-')}</p>",
+        f"<h2 style='margin:0; color:#2E2018;'>👋 {nombre_seguro}</h2>"
+        f"<p style='margin:2px 0 0 0; color:#7A5C48;'>Promoción {anio_seguro} • DNI: {dni_seguro}</p>",
         unsafe_allow_html=True,
     )
 with col_salir:
@@ -131,10 +148,10 @@ with tab_datos:
         st.write(f"**Grupo:** {datos.get('Grupo', 'Sin asignar')}")
         st.write(f"**Salón:** {datos.get('Salón', 'Sin asignar')}")
         st.write(f"**Bautismo:** {datos.get('Bautismo', 'Bautizado')}")
-        st.write(f"**Celular:** {datos.get('Celular Joven', '-')}")
-        st.write(f"**Apoderado 1:** {datos.get('Apoderado 1', '-')}")
-        if datos.get("Apoderado 2") and datos.get("Apoderado 2") != "-":
-            st.write(f"**Apoderado 2:** {datos.get('Apoderado 2')}")
+        st.caption(
+            "Por privacidad, los números de teléfono no se muestran en este portal. "
+            "Si necesitas actualizarlos, acércate a Secretaría."
+        )
 
     with c_qr:
         qr_token = datos.get("QR Token", "")
@@ -142,7 +159,15 @@ with tab_datos:
             img_qr = qrcode.make(qr_token)
             buf = BytesIO()
             img_qr.save(buf, format="PNG")
-            st.image(buf.getvalue(), caption=qr_token, use_container_width=True)
+            qr_bytes = buf.getvalue()
+            st.image(qr_bytes, caption=qr_token, use_container_width=True)
+            st.download_button(
+                label="⬇️ Descargar mi QR",
+                data=qr_bytes,
+                file_name=f"QR_{datos.get('DNI', 'catequizando')}.png",
+                mime="image/png",
+                use_container_width=True,
+            )
 
 with tab_asis:
     if asistencias:
@@ -152,8 +177,9 @@ with tab_asis:
             "estado": "Estado",
             "fecha_hora": "Fecha y Hora",
         })
+        cols_asis = [c for c in ["Tipo", "Evento / Tema", "Estado", "Fecha y Hora"] if c in df_asis.columns]
         st.dataframe(
-            df_asis[["Tipo", "Evento / Tema", "Estado", "Fecha y Hora"]],
+            df_asis[cols_asis],
             use_container_width=True,
             hide_index=True,
         )
@@ -163,8 +189,9 @@ with tab_asis:
 with tab_docs:
     if documentos:
         df_docs = pd.DataFrame(documentos)
+        cols_docs = [c for c in ["Documento", "Obligatorio", "Estado", "Fecha Recepción"] if c in df_docs.columns]
         st.dataframe(
-            df_docs[["Documento", "Obligatorio", "Estado", "Fecha Recepción"]],
+            df_docs[cols_docs],
             use_container_width=True,
             hide_index=True,
         )
@@ -181,8 +208,9 @@ with tab_pagos:
     st.markdown("**Historial de Pagos Realizados**")
     if pagos_historial:
         df_hist = pd.DataFrame(pagos_historial)
+        cols_hist = [c for c in ["Concepto", "Boleta", "Monto (S/)", "Método", "Fecha y Hora"] if c in df_hist.columns]
         st.dataframe(
-            df_hist[["Concepto", "Boleta", "Monto (S/)", "Método", "Fecha y Hora"]],
+            df_hist[cols_hist],
             use_container_width=True,
             hide_index=True,
         )
