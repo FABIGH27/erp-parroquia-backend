@@ -1,5 +1,6 @@
 from typing import List
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
+from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -14,11 +15,23 @@ from routers.rt_deps import (
     requerir_modulo,
     requerir_solo_admin,
 )
-from utils_r2 import eliminar_objeto_r2
+from utils_r2 import (
+    MAX_ARCHIVO_BYTES,
+    construir_key_archivo,
+    descargar_objeto_r2,
+    eliminar_objeto_r2,
+    procesar_foto_perfil,
+    subir_objeto_r2,
+    verificar_cuota_r2,
+)
 
 router = APIRouter()
 
 MODULOS_LECTURA_PADRON = {"directorio", "visualizador", "tesoreria", "secretaria", "grupos"}
+
+
+class FotoBloqueoUpdate(BaseModel):
+    bloqueada: bool
 
 
 def _requerir_lectura_padron(
@@ -188,6 +201,10 @@ def _construir_ficha_completa(
             "Celular Joven": alumno.celular_joven or "-",
             "Apoderado 1": f"{alumno.celular_apoderado_1} ({alumno.parentesco_apoderado_1 or 'Apoderado'})" if alumno.celular_apoderado_1 else "-",
             "Apoderado 2": f"{alumno.celular_apoderado_2} ({alumno.parentesco_apoderado_2 or 'Apoderado'})" if alumno.celular_apoderado_2 else "-",
+            "tiene_pin": bool(alumno.pin_hash),
+            "tiene_foto": bool(alumno.foto_key),
+            "foto_bloqueada": bool(alumno.foto_bloqueada),
+            "foto_tamano": int(alumno.foto_tamano or 0) if alumno.foto_key else None,
         },
         "asistencias": asistencias_lista,
         "pagos": {
@@ -298,6 +315,10 @@ def listar_catequizandos(
             "parentesco_apoderado_1_raw": j.parentesco_apoderado_1 or "",
             "celular_apoderado_2_raw": j.celular_apoderado_2 or "",
             "parentesco_apoderado_2_raw": j.parentesco_apoderado_2 or "",
+            "tiene_pin_raw": bool(j.pin_hash),
+            "tiene_foto_raw": bool(j.foto_key),
+            "foto_bloqueada_raw": bool(j.foto_bloqueada),
+            "foto_tamano_raw": int(j.foto_tamano or 0) if j.foto_key else 0,
         })
     return resultado
 
@@ -377,7 +398,7 @@ def eliminar_catequizando(
             ),
         )
 
-    # Guardamos las claves R2 de sus expedientes antes de borrar en cascada
+    # Guardamos las claves R2 de sus expedientes y foto de perfil antes de borrar en cascada
     keys_r2_expedientes = [
         fila[0]
         for fila in db.query(models.Expediente.archivo_key)
@@ -387,6 +408,7 @@ def eliminar_catequizando(
         )
         .all()
     ]
+    key_foto_perfil = alumno.foto_key
 
     try:
         db.delete(alumno)
@@ -400,6 +422,8 @@ def eliminar_catequizando(
 
     for key_exp in keys_r2_expedientes:
         eliminar_objeto_r2(key_exp)
+    if key_foto_perfil:
+        eliminar_objeto_r2(key_foto_perfil)
 
     return {"mensaje": "Catequizando eliminado correctamente."}
 
@@ -423,6 +447,173 @@ def obtener_ficha_completa(
         incluir_pagos=ver_tesoreria,
         incluir_documentos=ver_secretaria,
     )
+
+
+@router.post("/api/v1/catequizandos/{id_cateq}/resetear-pin", tags=["Gestión de Catequizandos"])
+def resetear_pin_portal_catequizando(
+    id_cateq: int,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_modulo("directorio", "escribir")),
+):
+    alumno = db.query(models.Catequizando).filter(models.Catequizando.id_cateq == id_cateq).first()
+    if not alumno:
+        raise HTTPException(status_code=404, detail="Catequizando no encontrado.")
+
+    anio_actual = obtener_anio_activo(db)
+    if alumno.anio_ciclo != anio_actual:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Este catequizando pertenece a la promoción {alumno.anio_ciclo} (histórica). "
+                f"Cambia el Año Operativo a {alumno.anio_ciclo} para resetear su PIN."
+            ),
+        )
+
+    alumno.pin_hash = None
+    db.commit()
+    return {
+        "mensaje": (
+            f"PIN del portal reseteado para {alumno.nombres} {alumno.apellidos}. "
+            "Ya puede activar uno nuevo usando los últimos 4 dígitos del celular de su apoderado."
+        ),
+    }
+
+
+@router.get("/api/v1/catequizandos/{id_cateq}/foto", tags=["Gestión de Catequizandos"])
+def ver_foto_catequizando(
+    id_cateq: int,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(_requerir_lectura_padron),
+):
+    alumno = db.query(models.Catequizando).filter(models.Catequizando.id_cateq == id_cateq).first()
+    if not alumno:
+        raise HTTPException(status_code=404, detail="Catequizando no encontrado.")
+    if not alumno.foto_key:
+        raise HTTPException(status_code=404, detail="Este catequizando no tiene foto de perfil.")
+
+    contenido, mime_r2 = descargar_objeto_r2(alumno.foto_key)
+    return Response(
+        content=contenido,
+        media_type=alumno.foto_mime or mime_r2 or "image/jpeg",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@router.post("/api/v1/catequizandos/{id_cateq}/foto", tags=["Gestión de Catequizandos"])
+def subir_foto_catequizando_staff(
+    id_cateq: int,
+    archivo: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_modulo("directorio", "escribir")),
+):
+    alumno = db.query(models.Catequizando).filter(models.Catequizando.id_cateq == id_cateq).first()
+    if not alumno:
+        raise HTTPException(status_code=404, detail="Catequizando no encontrado.")
+
+    anio_actual = obtener_anio_activo(db)
+    if alumno.anio_ciclo != anio_actual:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Este catequizando pertenece a la promoción {alumno.anio_ciclo} (histórica). "
+                f"Cambia el Año Operativo a {alumno.anio_ciclo} para actualizar su foto."
+            ),
+        )
+
+    contenido_raw = archivo.file.read(MAX_ARCHIVO_BYTES + 1)
+    contenido, mime_real, ext_real, nombre_limpio = procesar_foto_perfil(
+        contenido_raw,
+        archivo.filename or "perfil.jpg",
+    )
+    verificar_cuota_r2(db, len(contenido), bytes_reemplazados=alumno.foto_tamano or 0)
+
+    nueva_key = construir_key_archivo("perfiles", alumno.anio_ciclo, alumno.dni, alumno.id_cateq, ext_real)
+    key_anterior = alumno.foto_key
+
+    subir_objeto_r2(nueva_key, contenido, mime_real)
+    try:
+        alumno.foto_key = nueva_key
+        alumno.foto_nombre = nombre_limpio
+        alumno.foto_mime = mime_real
+        alumno.foto_tamano = len(contenido)
+        db.commit()
+        db.refresh(alumno)
+    except Exception:
+        db.rollback()
+        eliminar_objeto_r2(nueva_key)
+        raise
+
+    if key_anterior and key_anterior != nueva_key:
+        eliminar_objeto_r2(key_anterior)
+
+    return {
+        "mensaje": "Foto de perfil actualizada correctamente.",
+        "tiene_foto": True,
+        "foto_tamano": alumno.foto_tamano,
+    }
+
+
+@router.delete("/api/v1/catequizandos/{id_cateq}/foto", tags=["Gestión de Catequizandos"])
+def eliminar_foto_catequizando_staff(
+    id_cateq: int,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_modulo("directorio", "escribir")),
+):
+    alumno = db.query(models.Catequizando).filter(models.Catequizando.id_cateq == id_cateq).first()
+    if not alumno:
+        raise HTTPException(status_code=404, detail="Catequizando no encontrado.")
+
+    anio_actual = obtener_anio_activo(db)
+    if alumno.anio_ciclo != anio_actual:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Este catequizando pertenece a la promoción {alumno.anio_ciclo} (histórica). "
+                f"Cambia el Año Operativo a {alumno.anio_ciclo} para eliminar su foto."
+            ),
+        )
+
+    if not alumno.foto_key:
+        raise HTTPException(status_code=404, detail="Este catequizando no tiene foto de perfil.")
+
+    key_anterior = alumno.foto_key
+    alumno.foto_key = None
+    alumno.foto_nombre = None
+    alumno.foto_mime = None
+    alumno.foto_tamano = None
+    db.commit()
+    eliminar_objeto_r2(key_anterior)
+    return {"mensaje": "Foto de perfil eliminada correctamente."}
+
+
+@router.put("/api/v1/catequizandos/{id_cateq}/foto-bloqueo", tags=["Gestión de Catequizandos"])
+def actualizar_bloqueo_foto_catequizando(
+    id_cateq: int,
+    datos: FotoBloqueoUpdate,
+    db: Session = Depends(get_db),
+    _: models.Usuario = Depends(requerir_modulo("directorio", "escribir")),
+):
+    alumno = db.query(models.Catequizando).filter(models.Catequizando.id_cateq == id_cateq).first()
+    if not alumno:
+        raise HTTPException(status_code=404, detail="Catequizando no encontrado.")
+
+    anio_actual = obtener_anio_activo(db)
+    if alumno.anio_ciclo != anio_actual:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Este catequizando pertenece a la promoción {alumno.anio_ciclo} (histórica). "
+                f"Cambia el Año Operativo a {alumno.anio_ciclo} para modificar este permiso."
+            ),
+        )
+
+    alumno.foto_bloqueada = bool(datos.bloqueada)
+    db.commit()
+    estado_txt = "bloqueada" if alumno.foto_bloqueada else "habilitada"
+    return {
+        "mensaje": f"La subida de foto desde la app quedó {estado_txt}.",
+        "foto_bloqueada": alumno.foto_bloqueada,
+    }
 
 
 @router.put("/api/v1/admin/catequizandos/asignar-masivo", tags=["Gestión de Catequizandos"])
@@ -514,49 +705,3 @@ def importar_catequizandos_masivo(
 
     db.commit()
     return {"mensaje": "Importación finalizada", "creados": creados, "omitidos": omitidos}
-
-
-@router.get("/api/v1/portal/consulta/{dni}", tags=["Portal del Catequizando"])
-def consultar_ficha_por_dni(
-    dni: str,
-    anio: int | None = None,
-    db: Session = Depends(get_db),
-):
-    dni_limpio = dni.strip()
-    if len(dni_limpio) != 8 or not dni_limpio.isdigit():
-        raise HTTPException(status_code=400, detail="Ingresa un DNI válido de 8 dígitos.")
-
-    anio_obj = anio or obtener_anio_activo(db)
-    alumno = db.query(models.Catequizando).filter(
-        models.Catequizando.dni == dni_limpio,
-        models.Catequizando.anio_ciclo == anio_obj,
-    ).first()
-
-    # Si no aparece en la promoción activa (ej. cambio reciente a 2027), muestra su promoción más reciente
-    if not alumno and anio is None:
-        alumno = (
-            db.query(models.Catequizando)
-            .filter(models.Catequizando.dni == dni_limpio)
-            .order_by(models.Catequizando.anio_ciclo.desc())
-            .first()
-        )
-
-    if not alumno:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No encontramos un catequizando con ese DNI en la promoción {anio_obj}.",
-        )
-
-    ficha = _construir_ficha_completa(alumno, db)
-    for campo_privado in ("Celular Joven", "Apoderado 1", "Apoderado 2"):
-        ficha["datos"].pop(campo_privado, None)
-    for a in ficha.get("asistencias", []):
-        a.pop("registrado_por", None)
-    for p in ficha.get("pagos", {}).get("historial", []):
-        for k in ("Registrado por", "tiene_archivo", "archivo_nombre", "archivo_mime", "archivo_tamano"):
-            p.pop(k, None)
-    for d in ficha.get("documentos", []):
-        for k in ("id_exp", "Registrado por", "tiene_archivo", "archivo_nombre", "archivo_mime", "archivo_tamano"):
-            d.pop(k, None)
-    ficha["anio_ciclo"] = alumno.anio_ciclo
-    return ficha

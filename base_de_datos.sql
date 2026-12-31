@@ -1,6 +1,6 @@
 -- ==============================================================================
--- ESQUEMA EN PRODUCCIÓN (erp_parroquia - TiDB Cloud / 12 tablas, 98 columnas)
--- Sincronizado con models.py, columnas de Cloudflare R2, observacion, permisos TMP-* e índices UNIQUE.
+-- ESQUEMA EN PRODUCCIÓN (erp_parroquia - TiDB Cloud / 12 tablas, 104 columnas)
+-- Sincronizado con models.py, Cloudflare R2, observacion, portal PIN/foto, TMP-* y UNIQUE.
 -- ==============================================================================
 CREATE DATABASE IF NOT EXISTS erp_parroquia
     CHARACTER SET utf8mb4
@@ -62,6 +62,12 @@ CREATE TABLE IF NOT EXISTS catequizandos (
     grupo VARCHAR(20) NULL,
     salon VARCHAR(20) NULL,
     anio_ciclo INT NOT NULL DEFAULT 2026,
+    pin_hash VARCHAR(255) NULL,
+    foto_key VARCHAR(255) NULL,
+    foto_nombre VARCHAR(150) NULL,
+    foto_mime VARCHAR(80) NULL,
+    foto_tamano INT NULL,
+    foto_bloqueada TINYINT(1) NOT NULL DEFAULT 0,
     UNIQUE KEY uq_cateq_dni_anio (dni, anio_ciclo),
     UNIQUE KEY uq_cateq_qr_anio (qr_token, anio_ciclo),
     INDEX ix_catequizandos_anio_ciclo (anio_ciclo)
@@ -185,7 +191,6 @@ CREATE TABLE IF NOT EXISTS expedientes (
 -- 5. DATOS INICIALES (SEEDERS ALINEADOS CON rt_deps.ROLES_OFICIALES)
 -- ==============================================================================
 
--- Se inserta por nombre_rol (UNIQUE) para evitar choques de id_rol en BDs ya creadas.
 INSERT IGNORE INTO roles (nombre_rol, nivel_acceso) VALUES
 ('Administrador', 1),
 ('Coordinador', 2),
@@ -194,15 +199,5 @@ INSERT IGNORE INTO roles (nombre_rol, nivel_acceso) VALUES
 ('Catequista', 4),
 ('Vocal', 5);
 
--- Nota: En BDs antiguas donde Secretario quedó con nivel_acceso = 2,
--- routers/rt_deps.py igualmente aplica la jerarquía oficial definida en ROLES_OFICIALES.
--- Si deseas alinear el valor en tabla manualmente:
--- UPDATE roles SET nivel_acceso = 3 WHERE nombre_rol = 'Secretario';
--- UPDATE roles SET nivel_acceso = 5 WHERE nombre_rol = 'Vocal';
-
 INSERT IGNORE INTO configuracion_sistema (clave, valor) VALUES
 ('anio_activo', '2026');
-
--- Nota sobre la cuenta interna '00000001' (Sistema Escaner):
--- Si existe en la tabla usuarios para historial legado, el backend bloquea su inicio
--- de sesión en Web y APK y rechaza cualquier token asociado a ese DNI.

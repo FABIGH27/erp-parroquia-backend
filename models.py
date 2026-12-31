@@ -66,6 +66,12 @@ class Catequizando(Base):
     grupo = Column(String(20), nullable=True)  # Ej: "Grupo A", "Grupo B", "Grupo C", "Grupo D"
     salon = Column(String(20), nullable=True)  # Ej: "Salón 1", "Salón 2", "Salón 3", "Salón 4"
     anio_ciclo = Column(Integer, default=2026, nullable=False, index=True)
+    pin_hash = Column(String(255), nullable=True)
+    foto_key = Column(String(255), nullable=True)
+    foto_nombre = Column(String(150), nullable=True)
+    foto_mime = Column(String(80), nullable=True)
+    foto_tamano = Column(Integer, nullable=True)
+    foto_bloqueada = Column(Boolean, default=False, nullable=False)
 
 
 class Asistencia(Base):

@@ -515,11 +515,11 @@ def mostrar_respaldo():
         st.subheader("Generar Respaldo Completo")
         st.write(
             "- **Backup Técnico (`.json`):** Permite restaurar las 9 tablas principales de todas las promociones (`configuracion_sistema`, `roles`, `usuarios`, `catequizandos`, `conceptos_pago`, `documentos_requisito`, `asistencias`, `pagos` y `expedientes`).\n"
-            "- **Respaldo Legible (`.xlsx`):** Archivo Excel con esas tablas en pestañas separadas para archivo local (omite `password_hash` y conserva `dni`/celulares como texto)."
+            "- **Respaldo Legible (`.xlsx`):** Archivo Excel con esas tablas en pestañas separadas para archivo local (omite `password_hash` y `pin_hash`, y conserva `dni`/celulares como texto)."
         )
         st.caption(
             "Nota: las tablas operativas temporales (`claves_temporales`, `codigos_servicio` y `historial_escaneos`) "
-            "no se incluyen en el archivo `.json` de restauración. El `.json` guarda solo metadatos/claves de Cloudflare R2 (no las imágenes ni PDFs binarios); resguárdalo en una carpeta privada porque incluye `password_hash`."
+            "no se incluyen en el archivo `.json` de restauración. El `.json` guarda solo metadatos/claves de Cloudflare R2 (no las imágenes ni PDFs binarios); resguárdalo en una carpeta privada porque incluye `password_hash` y `pin_hash`."
         )
 
         if st.button("🔄 Generar Copia de Seguridad Ahora", type="primary", key="btn_gen_bk"):
@@ -541,6 +541,8 @@ def mostrar_respaldo():
                         df_t = pd.DataFrame(backup_data.get(tabla, []))
                         if tabla == "usuarios" and "password_hash" in df_t.columns:
                             df_t = df_t.drop(columns=["password_hash"])
+                        if tabla == "catequizandos" and "pin_hash" in df_t.columns:
+                            df_t = df_t.drop(columns=["pin_hash"])
                         sheet_name = tabla[:31]
                         df_t.to_excel(writer, index=False, sheet_name=sheet_name)
 

@@ -24,7 +24,7 @@ def mostrar_visualizador():
         f"Ficha integral de la promoción {anio_sel}",
         "assets/custodia.jpg",
     )
-    st.caption("Consulta en un solo lugar los datos personales, asistencias detalladas y secciones habilitadas para tu rol.")
+    st.caption("Consulta en un solo lugar los datos personales, foto de perfil, asistencias detalladas y secciones habilitadas para tu rol.")
 
     lista_j = api_get("/api/v1/catequizandos") or []
 
@@ -71,17 +71,40 @@ def mostrar_visualizador():
     documentos = ficha["documentos"] if ver_secretaria else []
 
     st.divider()
-    st.subheader(f"👤 {datos['Nombres']} {datos['Apellidos']}")
+    col_foto, col_cab = st.columns([1, 4.2])
+    with col_foto:
+        if datos.get("tiene_foto"):
+            try:
+                r_ft = api_get_raw(f"/api/v1/catequizandos/{id_mostrar}/foto", timeout=15)
+                if r_ft.status_code == 200:
+                    st.image(r_ft.content, width=130)
+                else:
+                    st.caption("Foto no disponible")
+            except Exception:
+                st.caption("Foto no disponible")
+        else:
+            st.markdown(
+                "<div style='width:110px; height:110px; border-radius:16px; border:2px dashed #D4A373; "
+                "display:flex; align-items:center; justify-content:center; color:#7A5C48; font-size:0.85rem; "
+                "text-align:center; background:#FAF6F0;'>Sin foto<br>de perfil</div>",
+                unsafe_allow_html=True,
+            )
 
-    d1, d2, d3, d4 = st.columns(4)
-    d1.markdown(f"**DNI:** {datos['DNI']}\n\n**QR Token:** `{datos['QR Token']}`")
-    d2.markdown(
-        f"**Colegio:** {datos['Colegio']}\n\n"
-        f"**Grupo / Salón:** {datos.get('Grupo', 'Sin asignar')} | {datos.get('Salón', 'Sin asignar')}\n\n"
-        f"**Bautismo:** {datos['Bautismo']}"
-    )
-    d3.markdown(f"**Celular Joven:** {datos['Celular Joven']}")
-    d4.markdown(f"**Apoderado 1:** {datos['Apoderado 1']}\n\n**Apoderado 2:** {datos['Apoderado 2']}")
+    with col_cab:
+        st.subheader(f"👤 {datos['Nombres']} {datos['Apellidos']}")
+        pin_lbl = "Activo" if datos.get("tiene_pin") else "Sin activar"
+        foto_bloq_lbl = "Bloqueada" if datos.get("foto_bloqueada") else "Habilitada"
+        st.caption(f"PIN App Portal: **{pin_lbl}** • Subida de foto desde App: **{foto_bloq_lbl}**")
+
+        d1, d2, d3, d4 = st.columns(4)
+        d1.markdown(f"**DNI:** {datos['DNI']}\n\n**QR Token:** `{datos['QR Token']}`")
+        d2.markdown(
+            f"**Colegio:** {datos['Colegio']}\n\n"
+            f"**Grupo / Salón:** {datos.get('Grupo', 'Sin asignar')} | {datos.get('Salón', 'Sin asignar')}\n\n"
+            f"**Bautismo:** {datos['Bautismo']}"
+        )
+        d3.markdown(f"**Celular Joven:** {datos['Celular Joven']}")
+        d4.markdown(f"**Apoderado 1:** {datos['Apoderado 1']}\n\n**Apoderado 2:** {datos['Apoderado 2']}")
 
     mapa_cat = {a["detalle"]: a for a in asistencias if a["tipo"] == "Catequesis"}
     mapa_misa = {a["detalle"]: a for a in asistencias if a["tipo"] == "Misa"}

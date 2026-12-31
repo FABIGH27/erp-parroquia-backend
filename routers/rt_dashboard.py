@@ -244,6 +244,12 @@ def exportar_backup_completo(
                 "celular_apoderado_2": c.celular_apoderado_2,
                 "parentesco_apoderado_2": c.parentesco_apoderado_2,
                 "anio_ciclo": c.anio_ciclo,
+                "pin_hash": c.pin_hash,
+                "foto_key": c.foto_key,
+                "foto_nombre": c.foto_nombre,
+                "foto_mime": c.foto_mime,
+                "foto_tamano": c.foto_tamano,
+                "foto_bloqueada": bool(c.foto_bloqueada),
             }
             for c in db.query(models.Catequizando).all()
         ],
@@ -402,6 +408,12 @@ def restaurar_backup_completo(
                     celular_apoderado_2=c.get("celular_apoderado_2"),
                     parentesco_apoderado_2=c.get("parentesco_apoderado_2"),
                     anio_ciclo=anio_c,
+                    pin_hash=c.get("pin_hash"),
+                    foto_key=c.get("foto_key"),
+                    foto_nombre=c.get("foto_nombre"),
+                    foto_mime=c.get("foto_mime"),
+                    foto_tamano=c.get("foto_tamano"),
+                    foto_bloqueada=bool(c.get("foto_bloqueada", False)),
                 ))
                 c_cat += 1
         db.flush()

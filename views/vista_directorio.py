@@ -2,7 +2,13 @@ from io import BytesIO
 import pandas as pd
 import qrcode
 import streamlit as st
+from utils.adjuntos import (
+    MAX_UPLOAD_BYTES,
+    formatear_tamano,
+    preparar_archivo_para_envio,
+)
 from utils.api import (
+    API_URL,
     COLEGIOS_PARROQUIA,
     ESTADOS_BAUTISMO,
     GRUPOS_OPCIONES,
@@ -10,11 +16,14 @@ from utils.api import (
     ahora_peru,
     api_delete,
     api_get,
+    api_get_raw,
     api_post,
     api_put,
+    auth_headers,
     aviso_solo_lectura,
     es_anio_historico,
     extraer_error_api,
+    get_http_session,
     puede_eliminar,
     puede_escribir,
 )
@@ -67,7 +76,7 @@ def mostrar_directorio():
                 bautismo_nuevo = c5.selectbox("Bautismo", ESTADOS_BAUTISMO)
                 cel_joven_nuevo = c6.text_input("Celular del Joven", max_chars=15, placeholder="Ej: 987654321")
 
-                st.markdown("**Contactos de Apoderados (hasta 2)**")
+                st.markdown("**Contactos de Apoderados (hasta 2 — usados para activar el PIN del portal)**")
                 a1, a2 = st.columns(2)
                 cel_ap1_nuevo = a1.text_input("Celular Apoderado 1", max_chars=15, placeholder="Ej: 912345678")
                 par_ap1_nuevo = a2.text_input("¿De quién es? (Apoderado 1)", placeholder="Ej: Mamá - María")
@@ -261,6 +270,182 @@ def mostrar_directorio():
                 else:
                     st.info("No hay catequizandos que coincidan con los filtros seleccionados.")
 
+            # --- GESTIÓN DE PIN DEL PORTAL Y FOTO DE PERFIL ---
+            st.divider()
+            with st.expander("🔐 Portal del Catequizando (PIN y Foto de Perfil)"):
+                opciones_portal = {
+                    f"{j['Nombres']} {j['Apellidos']} (DNI: {j['DNI']})": j
+                    for j in lista
+                }
+                cat_p = selector_con_buscador("Catequizando", opciones_portal, "portal_mgmt")
+                if cat_p:
+                    id_cp = int(cat_p["ID"])
+                    tiene_pin = bool(cat_p.get("tiene_pin_raw"))
+                    tiene_foto = bool(cat_p.get("tiene_foto_raw"))
+                    foto_bloq = bool(cat_p.get("foto_bloqueada_raw"))
+                    foto_tam = cat_p.get("foto_tamano_raw") or 0
+                    tiene_apoderado = bool(
+                        (cat_p.get("celular_apoderado_1_raw") or "").strip()
+                        or (cat_p.get("celular_apoderado_2_raw") or "").strip()
+                    )
+
+                    sp1, sp2, sp3 = st.columns(3)
+                    sp1.metric("PIN del Portal", "Activo" if tiene_pin else "Sin activar")
+                    sp2.metric("Foto de Perfil", f"Sí ({formatear_tamano(foto_tam)})" if tiene_foto else "Sin foto")
+                    sp3.metric("Subida desde App", "Bloqueada" if foto_bloq else "Habilitada")
+
+                    if not tiene_apoderado:
+                        st.warning(
+                            "Este catequizando no tiene celular de apoderado registrado. "
+                            "Agrégale uno en **Editar Catequizando** para que pueda activar su PIN en la app."
+                        )
+
+                    # Vista previa privada de la foto (sin enlaces externos)
+                    cache_fotos = st.session_state.setdefault("r2_links_activos", {})
+                    clave_foto = ("perfil", id_cp)
+                    if tiene_foto:
+                        fb1, fb2, _ = st.columns([1.4, 1.4, 2.2])
+                        if fb1.button("👁️ Ver foto de perfil", key=f"btn_ver_foto_{id_cp}"):
+                            try:
+                                r_foto = api_get_raw(f"/api/v1/catequizandos/{id_cp}/foto", timeout=20)
+                                if r_foto.status_code == 200:
+                                    cache_fotos[clave_foto] = r_foto.content
+                                else:
+                                    st.error(extraer_error_api(r_foto, "No se pudo cargar la foto de perfil."))
+                            except Exception as exc:
+                                st.error(extraer_error_api(exc, "Error al cargar la foto de perfil."))
+                        if clave_foto in cache_fotos and fb2.button("🙈 Ocultar foto", key=f"btn_ocultar_foto_{id_cp}"):
+                            cache_fotos.pop(clave_foto, None)
+                            st.rerun()
+                        if clave_foto in cache_fotos:
+                            st.image(cache_fotos[clave_foto], caption=f"{cat_p['Nombres']} {cat_p['Apellidos']}", width=220)
+
+                    if puede_ed:
+                        st.divider()
+                        col_pin, col_bloq = st.columns(2)
+                        with col_pin:
+                            st.markdown("**PIN de acceso (4 dígitos)**")
+                            if tiene_pin:
+                                conf_pin = st.checkbox(
+                                    "Confirmo resetear el PIN (deberá activarlo de nuevo con el celular del apoderado).",
+                                    key=f"chk_reset_pin_{id_cp}",
+                                )
+                                if conf_pin and st.button("🔑 Resetear PIN del Portal", key=f"btn_reset_pin_{id_cp}"):
+                                    r_rp = api_post(f"/api/v1/catequizandos/{id_cp}/resetear-pin", timeout=15)
+                                    if r_rp.status_code == 200:
+                                        st.cache_data.clear()
+                                        st.session_state["flash_directorio"] = (
+                                            "success",
+                                            r_rp.json().get("mensaje", "PIN reseteado correctamente."),
+                                        )
+                                        st.rerun()
+                                    else:
+                                        st.error(extraer_error_api(r_rp, "No se pudo resetear el PIN."))
+                            else:
+                                st.caption("Aún no activa su PIN. Se activará al ingresar a la app con los últimos 4 dígitos del celular de su apoderado.")
+
+                        with col_bloq:
+                            st.markdown("**Control de foto desde la app**")
+                            etq_toggle = "🔓 Habilitar subida de foto" if foto_bloq else "🚫 Bloquear subida de foto"
+                            ayuda_toggle = (
+                                "Permite nuevamente que el catequizando cambie o elimine su foto."
+                                if foto_bloq
+                                else "Impide que el catequizando suba, cambie o elimine su foto desde la app."
+                            )
+                            st.caption(ayuda_toggle)
+                            if st.button(etq_toggle, key=f"btn_bloq_foto_{id_cp}"):
+                                r_bf = api_put(
+                                    f"/api/v1/catequizandos/{id_cp}/foto-bloqueo",
+                                    json={"bloqueada": not foto_bloq},
+                                    timeout=15,
+                                )
+                                if r_bf.status_code == 200:
+                                    st.cache_data.clear()
+                                    st.session_state["flash_directorio"] = (
+                                        "success",
+                                        r_bf.json().get("mensaje", "Permiso de foto actualizado."),
+                                    )
+                                    st.rerun()
+                                else:
+                                    st.error(extraer_error_api(r_bf, "No se pudo actualizar el permiso de foto."))
+
+                        st.markdown("**Subir, reemplazar o eliminar foto de perfil (máx. 5 MB)**")
+                        ver_fp = st.session_state.get(f"ver_foto_up_{id_cp}", 0)
+                        modo_foto = st.radio(
+                            "Origen de la foto:",
+                            ["📁 Subir imagen", "📷 Tomar foto ahora"],
+                            horizontal=True,
+                            key=f"modo_foto_dir_{id_cp}_{ver_fp}",
+                        )
+                        if modo_foto == "📷 Tomar foto ahora":
+                            foto_up = st.camera_input(
+                                "Tomar foto para el carnet",
+                                key=f"cam_foto_dir_{id_cp}_{ver_fp}",
+                            )
+                            es_cam_fp = True
+                        else:
+                            foto_up = st.file_uploader(
+                                "Formatos permitidos: JPG, PNG o WEBP (se recorta cuadrada a 512×512 px)",
+                                type=["jpg", "jpeg", "png", "webp"],
+                                key=f"file_foto_dir_{id_cp}_{ver_fp}",
+                            )
+                            es_cam_fp = False
+
+                        af1, af2 = st.columns([1.4, 1.4])
+                        if foto_up is not None and af1.button(
+                            "☁️ Guardar foto de perfil",
+                            type="primary",
+                            key=f"btn_save_foto_{id_cp}",
+                        ):
+                            if getattr(foto_up, "size", 0) > MAX_UPLOAD_BYTES:
+                                st.error("La imagen supera el tamaño máximo permitido (5 MB).")
+                            else:
+                                nom_f, bytes_f, mime_f = preparar_archivo_para_envio(
+                                    foto_up,
+                                    es_camara=es_cam_fp,
+                                    prefijo_camara="perfil",
+                                )
+                                try:
+                                    with st.spinner("Recortando y subiendo foto de perfil..."):
+                                        r_sf = get_http_session().post(
+                                            f"{API_URL}/api/v1/catequizandos/{id_cp}/foto",
+                                            files={"archivo": (nom_f, bytes_f, mime_f)},
+                                            headers=auth_headers(),
+                                            timeout=60,
+                                        )
+                                    if r_sf.status_code in (200, 201):
+                                        cache_fotos.pop(clave_foto, None)
+                                        st.session_state[f"ver_foto_up_{id_cp}"] = ver_fp + 1
+                                        st.cache_data.clear()
+                                        st.session_state["flash_directorio"] = (
+                                            "success",
+                                            "Foto de perfil actualizada correctamente.",
+                                        )
+                                        st.rerun()
+                                    else:
+                                        st.error(extraer_error_api(r_sf, "No se pudo subir la foto de perfil."))
+                                except Exception as exc:
+                                    st.error(extraer_error_api(exc, "Error de conexión al subir la foto."))
+
+                        if tiene_foto:
+                            with af2:
+                                conf_df = st.checkbox(
+                                    "Confirmar eliminación de foto",
+                                    key=f"chk_del_foto_{id_cp}",
+                                )
+                                if conf_df and st.button("🗑️ Eliminar foto de perfil", key=f"btn_del_foto_{id_cp}"):
+                                    r_df = api_delete(f"/api/v1/catequizandos/{id_cp}/foto", timeout=20)
+                                    if r_df.status_code == 200:
+                                        cache_fotos.pop(clave_foto, None)
+                                        st.cache_data.clear()
+                                        st.session_state["flash_directorio"] = (
+                                            "success",
+                                            "Foto de perfil eliminada correctamente.",
+                                        )
+                                        st.rerun()
+                                    else:
+                                        st.error(extraer_error_api(r_df, "No se pudo eliminar la foto de perfil."))
+
             if puede_ed or puede_del:
                 st.divider()
                 titulo_exp = "✏️ Editar o Eliminar Catequizando" if puede_del else "✏️ Editar Catequizando"
@@ -301,7 +486,7 @@ def mostrar_directorio():
                                     max_chars=15,
                                 )
 
-                                st.markdown("**Contactos de Apoderados (hasta 2)**")
+                                st.markdown("**Contactos de Apoderados (hasta 2 — usados para activar el PIN del portal)**")
                                 ea1, ea2 = st.columns(2)
                                 edit_cel_ap1 = ea1.text_input(
                                     "Celular Apoderado 1",
@@ -368,7 +553,7 @@ def mostrar_directorio():
 
                         if puede_del:
                             st.caption(
-                                "Eliminar un catequizando también borra sus asistencias y expedientes en cascada "
+                                "Eliminar un catequizando también borra sus asistencias, expedientes y foto de perfil "
                                 "(si tiene pagos, primero deben anularse)."
                             )
                             conf_del = st.checkbox(
@@ -382,6 +567,9 @@ def mostrar_directorio():
                             ):
                                 r_del = api_delete(f"/api/v1/catequizandos/{cat_obj['ID']}", timeout=15)
                                 if r_del.status_code == 200:
+                                    st.session_state.get("r2_links_activos", {}).pop(
+                                        ("perfil", int(cat_obj["ID"])), None
+                                    )
                                     st.cache_data.clear()
                                     st.session_state["flash_directorio"] = (
                                         "success",

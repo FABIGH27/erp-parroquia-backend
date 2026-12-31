@@ -15,6 +15,7 @@ from routers import (
     rt_auth,
     rt_catequizandos,
     rt_dashboard,
+    rt_portal,
     rt_secretaria,
     rt_tesoreria,
 )
@@ -40,6 +41,12 @@ with engine.connect() as conn:
         "ALTER TABLE catequizandos ADD COLUMN grupo VARCHAR(20) NULL",
         "ALTER TABLE catequizandos ADD COLUMN salon VARCHAR(20) NULL",
         "ALTER TABLE catequizandos ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
+        "ALTER TABLE catequizandos ADD COLUMN pin_hash VARCHAR(255) NULL",
+        "ALTER TABLE catequizandos ADD COLUMN foto_key VARCHAR(255) NULL",
+        "ALTER TABLE catequizandos ADD COLUMN foto_nombre VARCHAR(150) NULL",
+        "ALTER TABLE catequizandos ADD COLUMN foto_mime VARCHAR(80) NULL",
+        "ALTER TABLE catequizandos ADD COLUMN foto_tamano INT NULL",
+        "ALTER TABLE catequizandos ADD COLUMN foto_bloqueada TINYINT(1) NOT NULL DEFAULT 0",
         "ALTER TABLE asistencias ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
         "ALTER TABLE conceptos_pago ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
         "ALTER TABLE pagos ADD COLUMN anio_ciclo INT NOT NULL DEFAULT 2026",
@@ -110,6 +117,10 @@ _NOMBRES_CAMPOS_VISIBLES = {
     "apellidos": "Apellidos",
     "nombre": "Nombre",
     "password": "Contraseña",
+    "pin": "PIN de 4 dígitos",
+    "pin_actual": "PIN actual",
+    "pin_nuevo": "Nuevo PIN",
+    "ultimos4_apoderado": "Últimos 4 dígitos del celular del apoderado",
     "codigo": "Código",
     "codigo_servicio": "Código de servicio",
     "codigo_boleta": "Código de boleta física",
@@ -338,6 +349,7 @@ async def manejar_error_inesperado(request: Request, _exc: Exception):
 
 app.include_router(rt_auth.router)
 app.include_router(rt_catequizandos.router)
+app.include_router(rt_portal.router)
 app.include_router(rt_asistencias.router)
 app.include_router(rt_tesoreria.router)
 app.include_router(rt_secretaria.router)

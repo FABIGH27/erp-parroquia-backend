@@ -23,6 +23,8 @@ BYTES_POR_GB_DECIMAL = 1_000_000_000  # Base decimal conservadora (8 GB = ~7.45 
 
 MAX_LADO_PX = 2000
 JPEG_QUALITY_DOC = 85
+PERFIL_SIZE_PX = 512
+JPEG_QUALITY_PERFIL = 82
 UMBRAL_SIN_RECOMPRIMIR_BYTES = 250 * 1024  # Fotos ya livianas (ej. WhatsApp)
 UMBRAL_PNG_A_JPEG_BYTES = 600 * 1024
 
@@ -147,7 +149,13 @@ def obtener_uso_r2_bytes(db: Session) -> int:
         .scalar()
         or 0
     )
-    return int(bytes_exp) + int(bytes_pag)
+    bytes_perf = (
+        db.query(func.coalesce(func.sum(models.Catequizando.foto_tamano), 0))
+        .filter(models.Catequizando.foto_key.isnot(None))
+        .scalar()
+        or 0
+    )
+    return int(bytes_exp) + int(bytes_pag) + int(bytes_perf)
 
 
 def resumen_estado_r2(db: Session) -> dict:
@@ -321,9 +329,49 @@ def procesar_archivo_adjunto(contenido: bytes, nombre_original: str) -> tuple[by
     return contenido_final, mime_final, ext_final, nombre_final
 
 
+def procesar_foto_perfil(contenido: bytes, nombre_original: str = "perfil.jpg") -> tuple[bytes, str, str, str]:
+    if not contenido:
+        raise HTTPException(status_code=400, detail="La imagen está vacía.")
+    if len(contenido) > MAX_ARCHIVO_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="La foto supera el límite máximo permitido de 5 MB.",
+        )
+
+    mime_real = _detectar_mime_por_bytes(contenido)
+    if mime_real not in ("image/jpeg", "image/png", "image/webp"):
+        raise HTTPException(
+            status_code=400,
+            detail="Formato de foto no permitido. Usa una imagen JPG, PNG o WEBP.",
+        )
+
+    try:
+        with Image.open(io.BytesIO(contenido)) as img:
+            img_proc = ImageOps.exif_transpose(img)
+            lado = min(img_proc.size[0], img_proc.size[1], PERFIL_SIZE_PX)
+            lado = max(lado, 1)
+            img_cuadrada = ImageOps.fit(
+                _a_rgb_fondo_blanco(img_proc),
+                (lado, lado),
+                method=Image.Resampling.LANCZOS,
+            )
+            buf = io.BytesIO()
+            img_cuadrada.save(buf, format="JPEG", quality=JPEG_QUALITY_PERFIL, optimize=True)
+            out_bytes = buf.getvalue()
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as e:
+        raise HTTPException(
+            status_code=400,
+            detail="No se pudo procesar la foto. Intenta tomar o elegir otra imagen.",
+        ) from e
+
+    nombre_final = _sanitizar_nombre_archivo(nombre_original or "perfil.jpg", "jpg")
+    return out_bytes, "image/jpeg", "jpg", nombre_final
+
+
 def construir_key_archivo(prefijo: str, anio_ciclo: int, dni: str, id_registro: int, ext: str) -> str:
     pref_limpio = re.sub(r"[^a-z0-9_]", "", (prefijo or "archivos").lower())
-    etiq = "exp" if pref_limpio == "expedientes" else ("pago" if pref_limpio == "pagos" else "doc")
+    mapa_etiq = {"expedientes": "exp", "pagos": "pago", "perfiles": "perfil"}
+    etiq = mapa_etiq.get(pref_limpio, "doc")
     dni_limpio = re.sub(r"[^0-9A-Za-z]", "", dni or "sin_dni")
     return f"{pref_limpio}/{int(anio_ciclo)}/{dni_limpio}/{etiq}_{int(id_registro)}_{secrets.token_hex(6)}.{ext}"
 
