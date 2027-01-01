@@ -4,13 +4,12 @@ Sistema integral multi-año de gestión logística, académica, financiera, docu
 
 ## 1. Arquitectura del Sistema
 
-El sistema opera bajo una arquitectura cliente-servidor desacoplada y modular en la nube, conectando una API REST centralizada con un panel web administrativo, un portal web de consulta, dos aplicaciones móviles Android (equipo de catequesis y portal del catequizando) y almacenamiento privado de archivos en Cloudflare R2.
+El sistema opera bajo una arquitectura cliente-servidor desacoplada y modular en la nube, conectando una API REST centralizada con un panel web administrativo, dos aplicaciones móviles Android (equipo de catequesis y portal del catequizando autenticado con PIN) y almacenamiento privado de archivos en Cloudflare R2.
 
 ```mermaid
 graph TD
     subgraph Clientes
         WEB["🖥️ Panel Web Administrativo<br/>(Streamlit Cloud - dashboard.py, utils/, views/)"]
-        PORTAL_WEB["🌐 Portal Web del Catequizando<br/>(Streamlit - portal_jovenes.py)"]
         APK_STAFF["📱 App Móvil Escáner QR<br/>(Flutter Android - erp_movil_catequesis)"]
         APK_PORTAL["🪪 App Portal del Catequizando<br/>(Flutter Android - portal_catequizandos)"]
     end
@@ -25,11 +24,10 @@ graph TD
     end
 
     WEB -->|HTTPS / JSON + JWT + Caché 45s| API
-    PORTAL_WEB -->|HTTPS / JSON Consulta por DNI| API
     APK_STAFF -->|HTTPS / JSON + JWT + Cola Offline| API
-    APK_PORTAL -->|HTTPS / JSON Consulta por DNI| API
+    APK_PORTAL -->|HTTPS / JSON + JWT + PIN + Foto R2| API
     API -->|SQLAlchemy ORM| DB
-    API -->|boto3 / URLs firmadas temporales| R2
+    API -->|boto3 / Stream privado autenticado| R2
 ```
 
 ### Estructura Modular del Repositorio (`erp-backend-fastapi`)
@@ -38,26 +36,26 @@ graph TD
 erp-backend-fastapi/
 ├── .streamlit/
 │   └── config.toml              # Tema franciscano y límite maxUploadSize = 5 MB
-├── main.py                      # Punto de entrada FastAPI, manejadores globales de errores (ERR-*) y sync de esquema
+├── main.py                      # Punto de entrada FastAPI, errores (ERR-*), sync de esquema y limpieza inicial RL
 ├── database.py                  # Conexión SQLAlchemy a TiDB Cloud (Linux CA / certifi en Windows / MySQL local)
-├── models.py                    # Modelos ORM (12 tablas, 97 columnas, índices por promoción y UNIQUE)
+├── models.py                    # Modelos ORM (13 tablas, 110 columnas, índices por promoción y UNIQUE)
 ├── schemas.py                   # Esquemas de validación Pydantic v2
 ├── security.py                  # JWT (HS256, iat/exp), hashing bcrypt directo y validación de SECRET_KEY
-├── utils_r2.py                  # Integración privada Cloudflare R2, compresión Pillow y cuota de seguridad (8 GB)
-├── base_de_datos.sql            # Respaldo SQL sincronizado con models.py y seeders de 6 roles
+├── utils_r2.py                  # Integración privada Cloudflare R2, compresión Pillow, recorte perfil y cuota (8 GB)
+├── base_de_datos.sql            # Respaldo SQL sincronizado con models.py (13 tablas, 110 columnas) y seeders
 ├── routers/                     # Endpoints modularizados del Backend
 │   ├── rt_deps.py               # RBAC (6 roles), revalidación TMP-* en vivo, Hora Perú y mensajes claros
 │   ├── rt_auth.py               # Login Web/JWT, rate limit, claves TMP-* y gestión completa de usuarios
-│   ├── rt_catequizandos.py      # CRUD catequizandos, ficha filtrada por rol, portal DNI, grupos e importación
+│   ├── rt_catequizandos.py      # CRUD catequizandos, ficha por rol, reset PIN, fotos/cuota oficina e importación
+│   ├── rt_portal.py             # Portal con PIN: estado, validar apoderado, activar, login, RL TiDB y foto (2/2)
 │   ├── rt_asistencias.py        # Escáner QR/manual, lote offline, padrón offline, auditoría y códigos SRV-*
 │   ├── rt_tesoreria.py          # Conceptos, pagos monto fijo (Opción A boleta) y comprobantes R2
-│   ├── rt_secretaria.py         # Documentos requisito, expedientes y archivos digitales R2
+│   ├── rt_secretaria.py         # Documentos requisito, expedientes (con observacion) y archivos digitales R2
 │   └── rt_dashboard.py          # KPIs/alertas filtrados por rol, multi-año y backup/restauración JSON (9 tablas)
 ├── dashboard.py                 # Punto de entrada Streamlit (Login, Sidebar RBAC, selector de año y enrutador)
-├── portal_jovenes.py            # Portal web público en solo lectura por DNI (sin teléfonos ni metadatos privados)
 ├── utils/                       # Utilidades compartidas del Panel Web
 │   ├── api.py                   # requests.Session(), caché 45s, extraer_error_api(), permisos y catálogos
-│   ├── adjuntos.py              # Barra de cuota R2, visor temporal y confirmación antes de eliminar
+│   ├── adjuntos.py              # Barra de cuota R2, cámara/subida, visor privado y confirmación al eliminar
 │   ├── estilos.py               # CSS franciscano, caché Base64, html.escape() y buscador sin tildes
 │   └── reportes.py              # Excel (@ texto para DNI/boleta/teléfonos), PDF adaptable y carnets QR A4
 ├── views/                       # Vistas independientes del Panel Web
@@ -76,40 +74,46 @@ erp-backend-fastapi/
 
 | Capa | Tecnologías | Despliegue | Responsabilidad |
 | :--- | :--- | :--- | :--- |
-| **Backend (API)** | Python 3.11+, FastAPI, SQLAlchemy, Pydantic v2, `python-jose` (JWT), `bcrypt`, `boto3`, `Pillow` | Render (`erp-parroquia-api.onrender.com`) | Reglas de negocio, RBAC, control global de errores en español, Hora Perú (`UTC-5`), compresión y firmado de archivos. |
-| **Base de Datos** | TiDB Cloud (compatible con MySQL) | TiDB Cloud | Persistencia relacional multi-año con integridad referencial e índices únicos. |
-| **Almacenamiento Privado** | Cloudflare R2 (API compatible con S3) | Cloudflare R2 | Custodia privada de partidas, DNI y comprobantes digitales mediante enlaces firmados temporales. |
-| **Panel Web y Portal** | Python, Streamlit (`@st.cache_data`, `@st.cache_resource`, `@st.fragment`), Pandas, Altair, `fpdf2`, OpenPyXL, QRCode | Streamlit Cloud (`dashboard.py` / `portal_jovenes.py`) | Administración integral, gráficos, reportes, carnets QR A4, respaldos y consulta web por DNI. |
+| **Backend (API)** | Python 3.11+, FastAPI, SQLAlchemy, Pydantic v2, `python-jose` (JWT), `bcrypt`, `boto3`, `Pillow` | Render (`erp-parroquia-api.onrender.com`) | Reglas de negocio, RBAC, portal con PIN y cuota de fotos, rate limit en TiDB, errores en español, Hora Perú (`UTC-5`) y custodia R2. |
+| **Base de Datos** | TiDB Cloud (compatible con MySQL) | TiDB Cloud | Persistencia relacional multi-año con integridad referencial, índices únicos y tabla de rate limiting (`portal_rate_limits`). |
+| **Almacenamiento Privado** | Cloudflare R2 (API compatible con S3) | Cloudflare R2 | Custodia privada de partidas, DNI, comprobantes digitales y fotos de perfil recortadas (`512×512 px`), servidos de forma autenticada. |
+| **Panel Web** | Python, Streamlit (`@st.cache_data`, `@st.cache_resource`, `@st.fragment`), Pandas, Altair, `fpdf2`, OpenPyXL, QRCode | Streamlit Cloud (`dashboard.py`) | Administración integral, gráficos, reportes, carnets QR A4, moderación de PIN/fotos y respaldos. |
 | **App Escáner QR (Staff)** | Flutter (Dart: `mobile_scanner`, `wakelock_plus`, `http`, `flutter_launcher_icons`) | Android (APK Release) | Escáner QR continuo, búsqueda manual, cola offline, alertas con privacidad por rol y turnos `SRV-*`. |
-| **App Portal Catequizandos** | Flutter (Dart: `http`, `shared_preferences`, `qr_flutter`, `flutter_launcher_icons`) | Android (APK Release) | Autogestión en solo lectura por DNI: carnet QR digital, asistencias, documentos y saldo de pagos. |
+| **App Portal Catequizandos** | Flutter (Dart: `http`, `shared_preferences`, `qr_flutter`, `image_picker`, `gal`, `path_provider`, `share_plus`, `flutter_launcher_icons`) | Android (APK Release) | Portal autenticado con DNI + PIN aleatorio: carnet QR exportable (foto obligatoria, límite `2/2`), asistencias, documentos y pagos. |
 
 ### Identidad Visual ("Paz y Bien")
 - **Café Espresso (`#2B1E17`):** Menú lateral, barras superiores y controles principales.
 - **Crema Cálido (`#F5EFE6`):** Fondo general, contenedores de lectura y fondo adaptativo del ícono móvil.
 - **Caramelo / Tierra (`#9C6644`):** Botones primarios, bordes de énfasis, alertas y gráficos interactivos.
-- **Rojo Confirmación (`RGB 170, 24, 24`):** Franja institucional superior en carnets QR (individuales y en bloque A4).
+- **Rojo Confirmación (`RGB 170, 24, 24`):** Franja institucional superior en carnets QR (individuales, bloque A4 y carnet digital).
 - **Tipografía e Iconografía:** *Times New Roman / Georgia* en web con tarjetas redondeadas y emblema de la Tau franciscana (`assets/`).
 
 ## 2. Optimización, Seguridad y Resiliencia
 
 - **Control Global de Errores en Español (`main.py` + `utils/api.py`):**
-  - Traduce errores de validación Pydantic (`422`), códigos HTTP genéricos en inglés y restricciones MySQL/TiDB (`IntegrityError` 1062, 1451, 1452, 1048, 1406) a mensajes claros.
+  - Traduce errores de validación Pydantic (`422`), códigos HTTP genéricos en inglés y restricciones MySQL/TiDB (`IntegrityError` 1062, 1451, 1452, 1048, 1406) a mensajes claros (incluyendo campos del portal como `pin`, `pin_actual`, `pin_nuevo`, `ultimos4_apoderado` y `activacion_token`).
   - Los fallos de conexión a BD (`503`) e inesperados (`500`) devuelven un código de soporte (`ERR-XXXXXXXX`) cuyo traceback queda registrado en Render Logs para diagnóstico rápido.
   - En el panel web, `extraer_error_api()` procesa respuestas JSON, HTML de Render, errores de red y timeouts sin mostrar volcados técnicos; además, los formularios usan `clear_on_submit=False` y mensajes `flash_*` para no perder datos escritos si ocurre un error.
 - **Autenticación, Rate Limit y Cuenta Interna:**
   - `security.py` usa `bcrypt` directo (límite de 72 bytes), exige `SECRET_KEY` en producción e incluye `iat` y `exp` en el JWT.
   - `obtener_usuario_actual` (`rt_deps.py`) revalida en TiDB en cada petición que el usuario esté activo, coincida `id_usuario` y siga vigente la clave `TMP-*`.
-  - Límite de intentos fallidos en memoria (`rt_auth.py` y `rt_asistencias.py`) tanto para logins web/APK como para códigos `TMP-*` y `SRV-*`.
+  - **Tokens aislados en el Portal (`rt_portal.py`):**
+    - Sesión del catequizando: JWT con `scope="portal_catequizando"`, `sub="PORTAL:{id_cateq}"` (sin colisión con DNI de staff) y huella `pin_v` derivada de `pin_hash` (cambiar o resetear el PIN invalida al instante cualquier sesión abierta).
+    - Activación en dos pasos: JWT temporal con `scope="portal_activacion"`, vigencia de **10 minutos** (`600 s`) y huella `ap_v` de los celulares de apoderado (si Secretaría modifica ese número antes de confirmar el PIN, el token deja de servir).
+  - **Rate Limiting:**
+    - En memoria (`rt_auth.py` y `rt_asistencias.py`) para logins web/APK y códigos `TMP-*` / `SRV-*`.
+    - **Persistente en TiDB (`portal_rate_limits`, `rt_portal.py`):** bloquea tras **5 fallos por IP + DNI** o **10 por DNI** durante **15 minutos** (`HTTP 429` con encabezado `Retry-After` y mensaje del tiempo restante), y limita `/estado/{dni}` a **25 consultas por IP/minuto**. Almacena solo un hash SHA-256 truncado de la IP (`pin_ip:{dni}:{hash}`, `pin_dni:{dni}`, `estado_ip:{hash}`), usa `with_for_update()` con reintento ante `IntegrityError`, limpia los contadores al acertar y ejecuta purga oportunista (~2% de llamadas) y al inicio (`main.py`) de filas vencidas con más de 24 h.
   - La cuenta interna `00000001` (`Sistema Escaner`) está bloqueada para login web/APK y cualquier token antiguo asociado a ese DNI es rechazado.
 - **Caché Segura y Rendimiento Web:**
   - `api_get()` usa `@st.cache_data(ttl=45)` validando `raise_for_status()`; las escrituras ejecutan `st.cache_data.clear()` y el sidebar ofrece **🔄 Actualizar datos**.
   - `get_http_session()` (`@st.cache_resource`) reutiliza conexiones HTTPS; `_img_b64()` cachea recursos gráficos; `@st.fragment` aísla tablas filtrables de Directorio y Asistencias.
-  - `dashboard.py` limpia también caches y enlaces R2 temporales (`r2_links_activos`, `ficha_id_actual`, `flash_*`) al cerrar sesión, protegiendo PCs compartidas.
+  - `dashboard.py` limpia caches y datos/imágenes R2 temporales en sesión (`r2_links_activos`, `ficha_id_actual`, `flash_*`) al cerrar sesión, protegiendo PCs compartidas.
+- **CORS (`main.py`):** Actualmente configurado con `allow_origins=["*"]` por compatibilidad durante desarrollo; la APK nativa no requiere comodín y puede restringirse antes del cierre si no se usará un cliente web externo.
 - **Arranque en Frío (Render Free):** Al iniciar una jornada operativa, basta con realizar una primera petición (`GET /api/v1/health` o abrir el login) para despertar el servidor.
 
-## 3. Modelo de Datos (12 tablas, 97 columnas)
+## 3. Modelo de Datos (13 tablas, 110 columnas)
 
-Al arrancar (`main.py`), SQLAlchemy ejecuta `create_all` y aplica sentencias `ALTER TABLE` controladas para compatibilidad retroactiva. El esquema SQL completo vive en `base_de_datos.sql`.
+Al arrancar (`main.py`), SQLAlchemy ejecuta `create_all` y aplica sentencias `ALTER TABLE` controladas para compatibilidad retroactiva. Cuando se añade por primera vez `foto_cambios_app`, marca `1` en los catequizandos que ya tenían foto cargada (`foto_key IS NOT NULL`). El esquema SQL completo vive en `base_de_datos.sql`.
 
 ```mermaid
 erDiagram
@@ -150,6 +154,13 @@ erDiagram
         bool activa
         datetime creado_en
     }
+    PORTAL_RATE_LIMITS {
+        string clave PK
+        int intentos
+        datetime ventana_inicio
+        datetime bloqueado_hasta
+        datetime actualizado_en
+    }
     CATEQUIZANDOS {
         int id_cateq PK
         string dni
@@ -166,6 +177,13 @@ erDiagram
         string celular_apoderado_2
         string parentesco_apoderado_2
         int anio_ciclo
+        string pin_hash
+        string foto_key
+        string foto_nombre
+        string foto_mime
+        int foto_tamano
+        bool foto_bloqueada
+        int foto_cambios_app
     }
     ASISTENCIAS {
         int id_asis PK
@@ -238,6 +256,7 @@ erDiagram
         int id_doc FK
         int id_usuario FK
         string estado
+        string observacion
         datetime fecha_rec
         int anio_ciclo
         string archivo_key
@@ -251,7 +270,8 @@ erDiagram
 - `catequizandos`: `uq_cateq_dni_anio (dni, anio_ciclo)` y `uq_cateq_qr_anio (qr_token, anio_ciclo)`.
 - `conceptos_pago`: `uq_concepto_nombre_anio (nombre_conc, anio_ciclo)`.
 - `pagos`: `uq_pago_concepto_promocion (id_cateq, id_concepto, anio_ciclo)`.
-- `asistencias`: `uq_asistencia_evento (id_cateq, anio_ciclo, tipo_asistencia, detalle_evento)`. *(En la BD heredada de 2026 se aplica tras limpiar registros de prueba con duplicados).*
+- `asistencias`: `uq_asistencia_evento (id_cateq, anio_ciclo, tipo_asistencia, detalle_evento)`. *(En una BD heredada se aplica tras limpiar duplicados).*
+- `portal_rate_limits`: clave primaria `clave` e índice `ix_portal_rate_limits_actualizado_en` para purga de expirados.
 
 ## 4. Reglas de Negocio y Catálogos
 
@@ -270,20 +290,29 @@ erDiagram
   - Cada evento/tema se registra una sola vez por catequizando dentro de **toda la promoción (`anio_ciclo`)**, sin importar la fecha ni mayúsculas/minúsculas (`409 Conflict` ante duplicado o `IntegrityError`).
   - En registros online (`/api/v1/asistencia`) manda el reloj del servidor; en lotes offline (`/api/v1/asistencias/lote`, máx. **500** registros) se rechazan filas cuya fecha esté adelantada más de 10 minutos respecto al servidor.
   - Privacidad de alertas en APK: quienes tienen lectura en Tesorería ven `Debe {concepto} (S/ XX.XX)`; el resto solo ve `Pago pendiente: {concepto}`.
+- **Portal del Catequizando (PIN, Validación y Regla de Fotos `2/2`):**
+  - Activación en dos pasos: primero se validan los **últimos 4 dígitos** de `celular_apoderado_1` o `celular_apoderado_2` (`POST /api/v1/portal/validar-apoderado`, emite `activacion_token` por 10 min) y recién después se crea y confirma el PIN de 4 dígitos con teclado numérico aleatorio (`bcrypt`). *(Existe compatibilidad temporal con `ultimos4_apoderado` directo en `/activar` para APKs anteriores, pendiente de retirar tras migrar a todos los dispositivos).*
+  - **Foto obligatoria para exportar carnet:** sin foto cargada en la app, los botones **Descargar** y **Compartir** quedan deshabilitados tanto en **Mi Carnet** como en **Ampliar**.
+  - **Límite de subidas desde la APK (`MAX_SUBIDAS_FOTO_APP = 2`):** subida **#1** = foto inicial, subida **#2** = único cambio permitido. El backend valida y suma de forma atómica (`UPDATE ... WHERE foto_bloqueada = 0 AND foto_cambios_app < 2`) y rechaza un tercer intento (`403`).
+  - **Sin eliminación desde la APK:** `DELETE /api/v1/portal/mi-foto` responde `403`. Solo la oficina puede eliminar o reemplazar fotos.
+  - **Control de oficina (`Directorio`):** las subidas hechas por el equipo no consumen el cupo del joven; eliminar una foto no reinicia el contador automáticamente. El staff puede bloquear/desbloquear, autorizar **1 cambio más**, reiniciar contador a **`0/2`** y resetear el PIN (invalidando sesiones activas).
 - **Tesorería (Monto Completo y Opción A de Boleta):**
   - No hay pagos por cuotas: se registra siempre el `monto_base` completo con `Decimal` y se bloquea un segundo cobro del mismo concepto al mismo catequizando en la promoción (`409 Conflict`).
   - `codigo_boleta` es obligatorio en backend y se guarda en mayúsculas (**Opción A**): **no permite** reutilizar la misma boleta en dos catequizandos distintos (`409 Conflict`), pero **sí permite** repetirla en el mismo catequizando para pagar varios conceptos en una sola visita.
   - Métodos válidos: `Efectivo`, `Yape` y `Transferencia`.
   - Al subir o reemplazar comprobantes digitales se conserva `pago.id_usuario` original para auditoría de quién cobró el dinero.
 - **Secretaría y Archivos Privados (Cloudflare R2):**
+  - Al marcar un documento como `Observado`, se registra el motivo (`observacion`), visible también en la pestaña **Documentos** y en la alerta superior del portal del catequizando.
   - Al adjuntar archivos a un documento ya marcado como `Entregado`, se conserva la fecha original de recepción (`fecha_rec`).
   - Formatos permitidos validados por *magic bytes*: `PDF`, `JPG`, `PNG`, `WEBP` (máx. **5 MB**, también fijado en `.streamlit/config.toml`).
-  - Las imágenes grandes se optimizan con Pillow (máx. 2000 px por lado, JPEG calidad 85, tope de seguridad de 25 MP contra *decompression bombs*).
-  - Cuota total de seguridad: **8.0 GB** por defecto (aviso en **7.0 GB**), enlaces firmados privados de 10 min (600 s, configurable entre 60 y 3600 s) y borrado limpio en R2 al eliminar registros o catequizandos.
+  - Las imágenes de expedientes/pagos se optimizan con Pillow (máx. 2000 px por lado, JPEG calidad 85, tope de seguridad de 25 MP contra *decompression bombs*) y las **fotos de perfil** se recortan cuadradas a **`512×512 px`** (`procesar_foto_perfil`).
+  - Cuota total de seguridad: **8.0 GB** por defecto (aviso en **7.0 GB**), visor privado en el panel web sin exponer enlaces públicos de R2 y borrado limpio en R2 al eliminar registros o catequizandos.
 - **Zona Horaria (`UTC-5`):** La BD almacena marcas en UTC; la API (`_a_hora_peru`) y el Dashboard (`ahora_peru`) convierten fechas, reportes, backups, tardanzas, vencimientos y filtros a **Hora Perú (UTC-5)**.
 - **Formato de Token QR:** `CAT-{DNI}` (se actualiza si se corrige el DNI).
 
-## 5. Flujo de Seguridad y Control de Asistencia QR
+## 5. Flujos de Seguridad
+
+### 5.1 Control de Asistencia QR (`erp_movil_catequesis`)
 
 ```mermaid
 sequenceDiagram
@@ -305,6 +334,33 @@ sequenceDiagram
     API-->>Cat: 200 OK + estado + alertas acordes al rol
 ```
 
+### 5.2 Activación de PIN y Subida de Foto (`portal_catequizandos`)
+
+```mermaid
+sequenceDiagram
+    actor Joven as Catequizando (APK Portal)
+    participant API as FastAPI (rt_portal.py)
+    participant DB as TiDB Cloud
+    participant R2 as Cloudflare R2
+
+    Joven->>API: GET /api/v1/portal/estado/{dni}
+    API->>DB: Verifica RL estado_ip (25/min) y estado PIN/apoderado
+    API-->>Joven: existe, primer_nombre, tiene_pin, tiene_apoderado
+
+    Joven->>API: POST /api/v1/portal/validar-apoderado (DNI + últimos 4)
+    API->>DB: Verifica RL persistente (5 IP+DNI / 10 DNI en 15 min)
+    API-->>Joven: activacion_token JWT (10 min, huella ap_v)
+
+    Joven->>API: POST /api/v1/portal/activar (DNI + activacion_token + PIN)
+    API->>DB: Guarda pin_hash (bcrypt), limpia RL y emite JWT (PORTAL:*)
+    API-->>Joven: access_token + ficha filtrada
+
+    Joven->>API: POST /api/v1/portal/mi-foto (JPG/PNG/WEBP)
+    API->>R2: Recorta 512x512 px y sube objeto privado
+    API->>DB: UPDATE atómico (foto_bloqueada=0 y foto_cambios_app < 2)
+    API-->>Joven: 200 OK + foto_cambios_app / foto_cambios_restantes (403 si >= 2)
+```
+
 ## 6. Seguridad y Control de Acceso (RBAC)
 
 ### Matriz de Permisos Oficial (`routers/rt_deps.py`)
@@ -322,26 +378,27 @@ sequenceDiagram
 
 > *`*` Coordinador solo gestiona usuarios operativos de nivel 3 a 5 (no Administrador/Coordinador ni borrado). Las claves temporales **`TMP-*`** solo habilitan `resumen`, `visualizador`, `directorio`, `asistencias`, `tesoreria`, `secretaria` y `grupos` en modo solo lectura o lectura/registro; no conceden permiso de **eliminar** ni acceso a `usuarios`, `accesos` o `respaldos`.*
 
-### Privacidad en Servidor y Portal Público
+### Privacidad en Servidor y Portal Autenticado
 - `GET /api/v1/dashboard/resumen`, `GET /api/v1/dashboard/alertas` y `GET /api/v1/catequizandos/{id_cateq}/ficha-completa` **filtran en el backend** los datos de Tesorería y Secretaría si el rol actual no tiene permiso de lectura en esos módulos.
-- El **Portal del Catequizando** (`GET /api/v1/portal/consulta/{dni}`, usado por `portal_jovenes.py` y `portal_catequizandos`) es exclusivamente de solo lectura por DNI exacto, sin listados globales, y **omite teléfonos**, **metadatos de archivos R2** y **nombres de voluntarios (`registrado_por`)**.
+- El **Portal del Catequizando** (`routers/rt_portal.py` + app Flutter `portal_catequizandos`) exige **DNI + PIN personal de 4 dígitos (`bcrypt`)** con teclado numérico aleatorio, validación previa de identidad con los últimos 4 dígitos de Apoderado 1 o 2 (`activacion_token` de 10 min) y JWT propio (`scope="portal_catequizando"`). No expone listados globales y **omite teléfonos** (`Celular Joven`, `Apoderado 1`, `Apoderado 2`), **claves/metadatos de archivos R2**, **`id_exp`** y **nombres de voluntarios (`registrado_por`)**.
 
-## 7. Módulos del Panel Web (`dashboard.py` + `views/` + `portal_jovenes.py`)
+## 7. Módulos del Panel Web (`dashboard.py` + `views/`)
 
 1. **📊 Resumen General (`vista_resumen.py`):** Encabezado con fecha en Hora Perú, KPIs filtrables (*General*, *Hoy*, *Por fecha*), gráficos de dona Altair y alertas filtrables por Colegio, Grupo y buscador; oculta métricas, gráficos y pestañas de Tesorería/Secretaría según permisos.
-2. **🔎 Visualizador General (`vista_visualizador.py`):** Buscador sin tildes/multipalabra (`selector_con_buscador`) con ficha en vivo, KPIs, 5 pestañas detalladas (*Temas 1–26*, *Misas 1–30*, *Actividades*, *Pagos* y *Documentos*) y visor de comprobantes/archivos R2 en solo lectura.
-3. **👥 Directorio de Catequizandos (`vista_directorio.py`):** Registro/edición (`clear_on_submit=False`), tabla aislada con `@st.fragment`, exportación Excel/PDF y carnets QR en PDF/PNG (individual `85 × 54 mm` y bloque A4 de 10 por página con ajuste dinámico para nombres largos).
+2. **🔎 Visualizador General (`vista_visualizador.py`):** Buscador sin tildes/multipalabra (`selector_con_buscador`) con **foto de perfil** y estado de cupo (`subidas usadas: X / 2`), KPIs, 5 pestañas detalladas (*Temas 1–26*, *Misas 1–30*, *Actividades*, *Pagos* y *Documentos*) y visor privado de comprobantes/archivos R2 en solo lectura.
+3. **👥 Directorio de Catequizandos (`vista_directorio.py`):**
+   - Registro/edición (`clear_on_submit=False`), tabla aislada con `@st.fragment`, exportación Excel/PDF y carnets QR en PDF/PNG (individual `85 × 54 mm` y bloque A4 de 10 por página con ajuste dinámico).
+   - Sección **🔐 Portal del Catequizando (PIN y Foto de Perfil):** métricas (`PIN del Portal`, `Foto de Perfil`, `Subida desde App` y `Subidas App X / 2`), vista previa privada (`👁️ Ver foto de perfil` / `🙈 Ocultar foto`), reseteo de PIN, **🚫 Bloquear / 🔓 Habilitar subida de foto**, **✅ Autorizar 1 cambio más**, **🔄 Reiniciar contador (`0/2`)**, subida o **📷 cámara en vivo** (sin descontar cupo) y eliminación de foto (sin reiniciar contador).
 4. **📋 Control de Asistencias (`vista_asistencias.py`):** Pestañas aisladas con `@st.fragment` para Catequesis, Misas y Actividades, más pestaña **Auditoría de Escaneos** (solo `Administrador` y `Coordinador`).
-5. **💰 Tesorería (`vista_tesoreria.py`):** Catálogo anual, barra de cuota R2, registro de pago con monto fijo, boleta física obligatoria, subida opcional de comprobante digital, filtros combinables, visor R2 privado y anulación con confirmación.
-6. **📁 Secretaría (`vista_secretaria.py`):** Catálogo anual de documentos requisito, barra de cuota R2, buscador `selector_con_buscador` en registro y consulta, subida/reemplazo y visor R2 privado con confirmación al eliminar.
+5. **💰 Tesorería (`vista_tesoreria.py`):** Catálogo anual, barra de cuota R2, buscador `selector_con_buscador` por catequizando, registro de pago con monto fijo, boleta física obligatoria, subida o **📷 cámara en vivo** de comprobante, filtros combinables, visor privado R2 y anulación con confirmación.
+6. **📁 Secretaría (`vista_secretaria.py`):** Catálogo anual de documentos requisito, barra de cuota R2, buscador `selector_con_buscador`, campo de motivo de observación (`Observado`), subida o **📷 cámara en vivo** y visor privado R2 con confirmación al eliminar.
 7. **🏫 Grupos y Salones (`vista_grupos.py`):** Asignación masiva por rangos A–Z (valida rangos invertidos y cruces entre bloques) y ajuste manual en tabla (`st.data_editor`) enviando solo las filas modificadas.
 8. **🔐 Accesos Temporales (`vista_admin.py`):** Generación y revocación en vivo de códigos `SRV-*` (máx. 4h) y claves `TMP-*` acotadas por módulo y modo.
 9. **👤 Gestión de Usuarios (`vista_admin.py`):** Creación (`clear_on_submit=False` con reseteo por versión), activación/baja, cambio de rol, reseteo de contraseña y eliminación segura (excluyendo `00000001`).
 10. **💾 Respaldo y Restauración (`vista_admin.py` — *Solo Administrador*):**
-    - Backup técnico `.json` de **9 tablas** (`configuracion_sistema`, `roles`, `usuarios`, `catequizandos`, `conceptos_pago`, `documentos_requisito`, `asistencias`, `pagos`, `expedientes`; no incluye `claves_temporales`, `codigos_servicio`, `historial_escaneos` ni binarios de R2). Guardar el `.json` en privado porque incluye `password_hash`.
-    - Respaldo legible `.xlsx` con las mismas 9 hojas (omite `password_hash` y conserva DNI/teléfonos como texto).
+    - Backup técnico `.json` de **9 tablas** (`configuracion_sistema`, `roles`, `usuarios`, `catequizandos` con `pin_hash` y campos `foto_*`/`foto_cambios_app`, `conceptos_pago`, `documentos_requisito`, `asistencias`, `pagos`, `expedientes` con `observacion`). No incluye `claves_temporales`, `codigos_servicio`, `historial_escaneos`, `portal_rate_limits` ni binarios de R2. Guardar el `.json` en privado porque contiene `password_hash` y `pin_hash`.
+    - Respaldo legible `.xlsx` con las mismas 9 hojas (omite `password_hash` y `pin_hash`, y conserva DNI/teléfonos como texto).
     - Restauración `.json` sin sobrescribir existentes e importación masiva de catequizandos desde `.xlsx` (`dtype=str`).
-11. **🌐 Portal Web del Catequizando (`portal_jovenes.py`):** Consulta por DNI de 8 dígitos con métricas, QR descargable en PNG, asistencias, documentos y pagos (sin mostrar teléfonos ni nombres de voluntarios).
 
 ## 8. Aplicaciones Móviles Android (Flutter)
 
@@ -351,8 +408,13 @@ sequenceDiagram
 - **Validaciones en Vivo:** Bloqueo por colegio (`403`), anti-duplicado estricto en toda la promoción (`409`) y cálculo automático de `Presente` / `Tardanza` en Hora Perú.
 
 ### 8.2 App Portal del Catequizando (`portal_catequizandos`)
-- Consulta en solo lectura por DNI de 8 dígitos con sesión recordada en `shared_preferences`.
-- Muestra carnet QR digital (`qr_flutter`), datos básicos (sin teléfonos), asistencias, documentos y saldo de pagos.
+- **Activación y Acceso Seguro:** Flujo en pasos con DNI (recordado en `shared_preferences`), validación previa de los **últimos 4 dígitos del celular del apoderado** antes de crear el PIN (`activacion_token` de 10 min) y teclado numérico aleatorio para crear, confirmar, iniciar sesión y cambiar el PIN. Si Secretaría resetea el PIN, la sesión se invalida y vuelve a pedir activación.
+- **Menú y Acciones:** El menú **`⋮`** permite **Subir/Cambiar foto** (o muestra `Foto bloqueada` / `Foto (autorizar en oficina)`), **Cambiar mi PIN**, **Bloquear app** y **Cambiar de DNI**.
+- **Carnet QR Digital y Foto Obligatoria (`2/2`):**
+  - Renderiza el carnet con `qr_flutter` y foto de perfil privada descargada desde la API.
+  - **Sin foto cargada**, **Descargar** (`gal`) y **Compartir** (`share_plus`) permanecen deshabilitados tanto en **Mi Carnet** como en **Ampliar**, mostrando un aviso superior.
+  - Muestra el contador de subidas (`1` inicial + `1` cambio permitido), avisa antes de usar el único cambio y pasa el botón a **`Ir a oficina`** al llegar a `2/2`. No incluye opción para borrar la foto.
+- **Pestañas:** *Mi Carnet* (con progreso y alertas de documentos observados), *Asistencia* (filtros por categoría), *Documentos* (muestra el motivo cuando hay observación) y *Pagos* (resumen e historial).
 
 ## 9. Referencia de Endpoints (API REST)
 
@@ -378,10 +440,22 @@ sequenceDiagram
 | | `PUT` | `/api/v1/admin/usuarios/{id}/rol` | Cambiar rol asignado. |
 | | `PUT` | `/api/v1/admin/usuarios/{id}/password` | Resetear contraseña. |
 | | `DELETE` | `/api/v1/admin/usuarios/{id}` | Eliminar cuenta sin historial operativo. |
-| **`rt_catequizandos.py`** | `GET` | `/api/v1/portal/consulta/{dni}` | Consulta pública en solo lectura (sin teléfonos, R2 ni `registrado_por`). |
-| | `GET / POST` | `/api/v1/catequizandos` | Listar directorio y registrar catequizando. |
-| | `PUT / DELETE` | `/api/v1/catequizandos/{id_cateq}` | Actualizar o eliminar (limpia archivos R2 de expedientes en cascada). |
+| **`rt_portal.py`** | `GET` | `/api/v1/portal/estado/{dni}` | Consulta inicial (RL 25/min por IP): `primer_nombre`, `tiene_pin`, `tiene_apoderado`. |
+| | `POST` | `/api/v1/portal/validar-apoderado` | Valida últimos 4 dígitos del apoderado (RL TiDB) y emite `activacion_token` (10 min). |
+| | `POST` | `/api/v1/portal/activar` | Crea PIN (`bcrypt`) validando `activacion_token` (con fallback temporal legacy). |
+| | `POST` | `/api/v1/portal/login` | Login del catequizando por DNI + PIN con RL persistente en TiDB (`429` + `Retry-After`). |
+| | `GET` | `/api/v1/portal/mi-ficha` | Ficha propia filtrada (sin teléfonos, R2, `id_exp` ni `registrado_por`) + cupo `foto_*`. |
+| | `PUT` | `/api/v1/portal/cambiar-pin` | Cambia el PIN validando el actual y renueva el JWT (`pin_v`). |
+| | `POST` | `/api/v1/portal/mi-foto` | Sube foto recortada `512×512 px` a R2 con control atómico (`MAX_SUBIDAS_FOTO_APP = 2`). |
+| | `GET` | `/api/v1/portal/mi-foto` | Devuelve la foto de perfil autenticada (`Cache-Control: private, no-store`). |
+| | `DELETE` | `/api/v1/portal/mi-foto` | Bloqueado con `403` (solo oficina puede eliminar fotos). |
+| **`rt_catequizandos.py`** | `GET / POST` | `/api/v1/catequizandos` | Listar directorio (incluye `*_raw` de PIN y cuota de foto) y registrar catequizando. |
+| | `PUT / DELETE` | `/api/v1/catequizandos/{id_cateq}` | Actualizar o eliminar (limpia expedientes y foto de perfil en R2). |
 | | `GET` | `/api/v1/catequizandos/{id_cateq}/ficha-completa` | Ficha integral filtrada según permisos de Tesorería y Secretaría. |
+| | `POST` | `/api/v1/catequizandos/{id_cateq}/resetear-pin` | Borra `pin_hash` e invalida sesiones activas del portal. |
+| | `GET / POST / DELETE` | `/api/v1/catequizandos/{id_cateq}/foto` | Ver, subir/reemplazar (no consume cupo del joven) o eliminar foto (no reinicia cupo). |
+| | `PUT` | `/api/v1/catequizandos/{id_cateq}/foto-bloqueo` | Bloquea o habilita la subida de foto desde la app del catequizando. |
+| | `POST` | `/api/v1/catequizandos/{id_cateq}/foto-autorizar` | Autoriza `+1` cambio de foto desde la app o reinicia el contador a `0/2`. |
 | | `PUT` | `/api/v1/admin/catequizandos/asignar-masivo` | Asignación masiva de grupos y salones. |
 | | `POST` | `/api/v1/admin/importar/catequizandos` | Importación masiva desde Excel (Solo Administrador). |
 | **`rt_tesoreria.py`** | `GET` | `/api/v1/tesoreria/r2/estado` | Estado y cuota de almacenamiento Cloudflare R2. |
@@ -394,7 +468,7 @@ sequenceDiagram
 | **`rt_secretaria.py`** | `GET` | `/api/v1/secretaria/r2/estado` | Estado y cuota de almacenamiento Cloudflare R2. |
 | | `GET / POST` | `/api/v1/secretaria/documentos` | Listar y crear documentos requisito. |
 | | `DELETE` | `/api/v1/secretaria/documentos/{id_doc}` | Eliminar documento del catálogo. |
-| | `POST` | `/api/v1/secretaria/expedientes` | Registrar o actualizar estado (conserva fecha original si ya estaba `Entregado`). |
+| | `POST` | `/api/v1/secretaria/expedientes` | Registrar o actualizar estado y `observacion` (conserva fecha si ya estaba `Entregado`). |
 | | `GET` | `/api/v1/secretaria/expedientes/{dni}` | Consultar expediente completo de un catequizando. |
 | | `DELETE` | `/api/v1/secretaria/expedientes/{id_exp}` | Eliminar registro y limpiar archivo R2. |
 | | `POST / DELETE` | `/api/v1/secretaria/expedientes/{id_exp}/archivo` | Subir/reemplazar o eliminar archivo digital en R2. |
@@ -419,11 +493,6 @@ git commit -m "Descripción del cambio"
 git push origin main
 ```
 
-Para ejecutar el portal web de consulta por separado (en local o como segunda app en Streamlit Cloud):
-```powershell
-streamlit run portal_jovenes.py
-```
-
 ### Compilación de las APKs (Flutter)
 ```powershell
 # App de Control y Escáner QR (erp_movil_catequesis)
@@ -432,13 +501,28 @@ flutter build apk --release
 
 # App Portal del Catequizando (portal_catequizandos)
 flutter pub get
-dart run flutter_launcher_icons
+flutter analyze
+flutter test
 flutter build apk --release
 ```
-El instalador generado se ubica en `build/app/outputs/flutter-apk/app-release.apk`.
+El instalador generado se ubica en `build/app/outputs/flutter-apk/app-release.apk`. *(En `portal_catequizandos`, `share_plus` puede mostrar una advertencia de Kotlin Gradle Plugin / KGP en rojo en PowerShell; no impide compilar actualmente, aunque probablemente requerirá actualizar el plugin en futuras versiones de Flutter).*
 
-### Recomendaciones Operativas
-- Descargar un **Backup Técnico (`.json`)** semanal desde `💾 Respaldo y Restauración` y guardarlo en una carpeta privada (complementar periódicamente con respaldo de los archivos en Cloudflare R2, ya que el `.json` no contiene imágenes ni PDFs binarios).
+### Desbloqueo Manual de Rate Limiting (TiDB Cloud)
+```sql
+-- Revisar bloqueos e intentos activos
+SELECT clave, intentos, ventana_inicio, bloqueado_hasta, actualizado_en
+FROM portal_rate_limits
+ORDER BY actualizado_en DESC;
+
+-- Desbloquear un DNI específico (por IP+DNI y global)
+DELETE FROM portal_rate_limits
+WHERE clave = 'pin_dni:TU_DNI'
+   OR clave LIKE 'pin_ip:TU_DNI:%';
+```
+
+### Recomendaciones Operativas y Pendientes de Cierre
+- Descargar un **Backup Técnico (`.json`)** semanal desde `💾 Respaldo y Restauración` y guardarlo en una carpeta privada (complementar periódicamente con respaldo de los archivos en Cloudflare R2; el `.json` no incluye binarios de R2 ni `portal_rate_limits`, pero sí `password_hash` y `pin_hash`).
 - Ante cualquier mensaje con código `ERR-XXXXXXXX`, buscar ese código en **Render → `erp-parroquia-api` → Logs** para ubicar la causa exacta.
 - Antes de una jornada masiva, abrir `/api/v1/health` o el login del Dashboard ~1 minuto antes para despertar Render y generar los códigos `SRV-*` indicando siempre tema/misa, colegio y hora límite de tardanza.
 - Verificar en cada entrega que el **Código de Boleta Física** coincida con el talonario y pulsar **🔄 Actualizar datos** si se necesitan ver al instante registros recién escaneados en puerta.
+- **Antes del pase definitivo a producción:** seguir el documento `plan_limpieza_produccion.md` para depurar datos/archivos de prueba (sin perder cuentas ni roles), confirmar `anio_activo` (`2026` vs. `2027`), revisar la política `CORS` en `main.py` y retirar el fallback temporal `ultimos4_apoderado` en `POST /api/v1/portal/activar` cuando todos los dispositivos tengan instalada la versión nueva de la APK.
