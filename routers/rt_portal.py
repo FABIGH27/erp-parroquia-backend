@@ -1,12 +1,14 @@
 import hashlib
+import math
+import random
 import re
-import time
-from collections import deque
-from threading import Lock
+from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from pydantic import BaseModel, Field
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 import models
 import security
@@ -27,17 +29,20 @@ router = APIRouter(tags=["Portal del Catequizando"])
 _bearer_portal = HTTPBearer(auto_error=False)
 
 _PORTAL_SCOPE = "portal_catequizando"
+_PORTAL_ACT_SCOPE = "portal_activacion"
+_ACT_TOKEN_SEG = 600  # 10 minutos para crear y confirmar el PIN tras validar al apoderado
 
-# Rate limiting en memoria (intentos fallidos por IP+DNI, por DNI y consultas por IP)
-_RL_LOCK = Lock()
-_RL_PIN_FALLIDOS: dict[str, deque[float]] = {}
-_RL_PIN_DNI: dict[str, deque[float]] = {}
-_RL_ESTADO_IP: dict[str, deque[float]] = {}
+# Rate limiting persistente en TiDB (tabla portal_rate_limits)
 _MAX_INTENTOS_PIN_IP = 5
 _MAX_INTENTOS_PIN_DNI = 10
 _VENTANA_PIN_SEG = 900      # 15 minutos
 _MAX_CONSULTAS_ESTADO = 25
 _VENTANA_ESTADO_SEG = 60    # 1 minuto
+_PROB_LIMPIEZA_RL = 0.02    # Limpieza oportunista liviana (~2% de las llamadas)
+
+
+def _ahora_utc_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def _ip_cliente(request: Request) -> str:
@@ -47,36 +52,186 @@ def _ip_cliente(request: Request) -> str:
     return request.client.host if request.client else "desconocida"
 
 
-def _limpiar_cola(cola: deque[float], ahora: float, ventana: int):
-    while cola and ahora - cola[0] > ventana:
-        cola.popleft()
+def _hash_ip(ip: str) -> str:
+    return hashlib.sha256((ip or "desconocida").encode("utf-8")).hexdigest()[:16]
 
 
-def _verificar_rate_limit(bucket: dict[str, deque[float]], clave: str, limite: int, ventana: int, msg: str):
-    ahora = time.monotonic()
-    with _RL_LOCK:
-        cola = bucket.get(clave)
-        if not cola:
-            return
-        _limpiar_cola(cola, ahora, ventana)
-        if not cola:
-            bucket.pop(clave, None)
-            return
-        if len(cola) >= limite:
-            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=msg)
+def _clave_rl_ip_dni(ip: str, dni: str) -> str:
+    return f"pin_ip:{dni}:{_hash_ip(ip)}"
 
 
-def _registrar_evento_rl(bucket: dict[str, deque[float]], clave: str, ventana: int):
-    ahora = time.monotonic()
-    with _RL_LOCK:
-        cola = bucket.setdefault(clave, deque())
-        _limpiar_cola(cola, ahora, ventana)
-        cola.append(ahora)
+def _clave_rl_dni(dni: str) -> str:
+    return f"pin_dni:{dni}"
 
 
-def _limpiar_rl(bucket: dict[str, deque[float]], clave: str):
-    with _RL_LOCK:
-        bucket.pop(clave, None)
+def _clave_rl_estado_ip(ip: str) -> str:
+    return f"estado_ip:{_hash_ip(ip)}"
+
+
+def _lanzar_429(bloqueado_hasta: datetime, ahora: datetime, msg_base: str):
+    restante_seg = max(1, int(math.ceil((bloqueado_hasta - ahora).total_seconds())))
+    if restante_seg >= 60:
+        minutos = max(1, int(math.ceil(restante_seg / 60)))
+        sufijo = f"Intenta nuevamente en aproximadamente {minutos} minuto(s)."
+    else:
+        sufijo = f"Intenta nuevamente en aproximadamente {restante_seg} segundo(s)."
+    raise HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=f"{msg_base} {sufijo}",
+        headers={"Retry-After": str(restante_seg)},
+    )
+
+
+def _limpiar_expirados_rl_oportunista(db: Session, ahora: datetime):
+    if random.random() >= _PROB_LIMPIEZA_RL:
+        return
+    try:
+        corte = ahora - timedelta(hours=24)
+        (
+            db.query(models.PortalRateLimit)
+            .filter(
+                models.PortalRateLimit.actualizado_en < corte,
+                or_(
+                    models.PortalRateLimit.bloqueado_hasta.is_(None),
+                    models.PortalRateLimit.bloqueado_hasta < ahora,
+                ),
+            )
+            .delete(synchronize_session=False)
+        )
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
+def _verificar_rate_limit_db(
+    db: Session,
+    clave: str,
+    limite: int,
+    ventana_seg: int,
+    msg_base: str,
+):
+    ahora = _ahora_utc_naive()
+    reg = (
+        db.query(models.PortalRateLimit)
+        .filter(models.PortalRateLimit.clave == clave)
+        .first()
+    )
+    if not reg:
+        return
+
+    if reg.bloqueado_hasta is not None:
+        if reg.bloqueado_hasta > ahora:
+            _lanzar_429(reg.bloqueado_hasta, ahora, msg_base)
+        return
+
+    if (ahora - reg.ventana_inicio).total_seconds() >= ventana_seg:
+        return
+
+    if int(reg.intentos or 0) >= limite:
+        exp_estimado = reg.ventana_inicio + timedelta(seconds=ventana_seg)
+        _lanzar_429(max(exp_estimado, ahora + timedelta(seconds=1)), ahora, msg_base)
+
+
+def _verificar_bloqueo_pin(db: Session, ip: str, dni: str):
+    msg_base = "Demasiados intentos fallidos."
+    _verificar_rate_limit_db(
+        db, _clave_rl_ip_dni(ip, dni), _MAX_INTENTOS_PIN_IP, _VENTANA_PIN_SEG, msg_base
+    )
+    _verificar_rate_limit_db(
+        db, _clave_rl_dni(dni), _MAX_INTENTOS_PIN_DNI, _VENTANA_PIN_SEG, msg_base
+    )
+
+
+def _incrementar_rl_db(
+    db: Session,
+    clave: str,
+    limite: int,
+    ventana_seg: int,
+    *,
+    commit: bool = True,
+):
+    ahora = _ahora_utc_naive()
+    for intento_tx in range(2):
+        reg = (
+            db.query(models.PortalRateLimit)
+            .filter(models.PortalRateLimit.clave == clave)
+            .with_for_update()
+            .first()
+        )
+        if not reg:
+            nuevo = models.PortalRateLimit(
+                clave=clave,
+                intentos=1,
+                ventana_inicio=ahora,
+                bloqueado_hasta=(
+                    ahora + timedelta(seconds=ventana_seg) if 1 >= limite else None
+                ),
+                actualizado_en=ahora,
+            )
+            db.add(nuevo)
+            try:
+                if commit:
+                    db.commit()
+                else:
+                    db.flush()
+                return
+            except IntegrityError:
+                db.rollback()
+                if intento_tx == 0:
+                    continue
+                raise
+
+        ventana_expirada = (ahora - reg.ventana_inicio).total_seconds() >= ventana_seg
+        bloqueo_expirado = reg.bloqueado_hasta is not None and reg.bloqueado_hasta <= ahora
+
+        if ventana_expirada or bloqueo_expirado:
+            reg.intentos = 1
+            reg.ventana_inicio = ahora
+            reg.bloqueado_hasta = (
+                ahora + timedelta(seconds=ventana_seg) if 1 >= limite else None
+            )
+        else:
+            reg.intentos = int(reg.intentos or 0) + 1
+            if reg.intentos >= limite:
+                reg.bloqueado_hasta = ahora + timedelta(seconds=ventana_seg)
+        reg.actualizado_en = ahora
+
+        if commit:
+            db.commit()
+        else:
+            db.flush()
+        return
+
+
+def _registrar_fallo_pin(db: Session, ip: str, dni: str, *, incluir_dni: bool = True):
+    _incrementar_rl_db(
+        db, _clave_rl_ip_dni(ip, dni), _MAX_INTENTOS_PIN_IP, _VENTANA_PIN_SEG, commit=True
+    )
+    if incluir_dni:
+        _incrementar_rl_db(
+            db, _clave_rl_dni(dni), _MAX_INTENTOS_PIN_DNI, _VENTANA_PIN_SEG, commit=True
+        )
+    _limpiar_expirados_rl_oportunista(db, _ahora_utc_naive())
+
+
+def _limpiar_rl_pin_en_sesion(db: Session, ip: str, dni: str):
+    claves = [_clave_rl_ip_dni(ip, dni), _clave_rl_dni(dni)]
+    (
+        db.query(models.PortalRateLimit)
+        .filter(models.PortalRateLimit.clave.in_(claves))
+        .delete(synchronize_session=False)
+    )
+
+
+def _verificar_y_registrar_estado_ip(db: Session, ip: str):
+    clave = _clave_rl_estado_ip(ip)
+    msg_base = "Demasiadas consultas seguidas."
+    _verificar_rate_limit_db(db, clave, _MAX_CONSULTAS_ESTADO, _VENTANA_ESTADO_SEG, msg_base)
+    _incrementar_rl_db(db, clave, _MAX_CONSULTAS_ESTADO + 1, _VENTANA_ESTADO_SEG, commit=True)
+    _limpiar_expirados_rl_oportunista(db, _ahora_utc_naive())
 
 
 def _solo_digitos(valor: str | None) -> str:
@@ -96,6 +251,15 @@ def _huella_pin(pin_hash: str) -> str:
     return hashlib.sha256(pin_hash.encode("utf-8")).hexdigest()[:12]
 
 
+def _huella_apoderados(alumno: models.Catequizando) -> str:
+    codigos = sorted(_ultimos4_apoderados(alumno))
+    return hashlib.sha256("|".join(codigos).encode("utf-8")).hexdigest()[:12]
+
+
+def _primer_nombre(alumno: models.Catequizando) -> str:
+    return (alumno.nombres or "").strip().split()[0] if alumno.nombres else "Catequizando"
+
+
 def _buscar_catequizando_portal(db: Session, dni: str) -> models.Catequizando | None:
     anio_obj = obtener_anio_activo(db)
     alumno = db.query(models.Catequizando).filter(
@@ -113,7 +277,7 @@ def _buscar_catequizando_portal(db: Session, dni: str) -> models.Catequizando | 
 
 
 def _crear_token_portal(alumno: models.Catequizando) -> str:
-    # sub usa prefijo PORTAL: para no colisionar jamás con DNI de usuarios staff
+    # sub usa prefijo PORTAL: para evitar colisiones con DNI de usuarios staff
     return security.crear_token_acceso({
         "sub": f"PORTAL:{alumno.id_cateq}",
         "scope": _PORTAL_SCOPE,
@@ -122,6 +286,47 @@ def _crear_token_portal(alumno: models.Catequizando) -> str:
         "anio_ciclo": alumno.anio_ciclo,
         "pin_v": _huella_pin(alumno.pin_hash or ""),
     })
+
+
+def _crear_token_activacion(alumno: models.Catequizando) -> str:
+    expira = datetime.now(timezone.utc) + timedelta(seconds=_ACT_TOKEN_SEG)
+    payload = {
+        "sub": f"PORTAL_ACT:{alumno.id_cateq}",
+        "scope": _PORTAL_ACT_SCOPE,
+        "id_cateq": alumno.id_cateq,
+        "dni": alumno.dni,
+        "anio_ciclo": alumno.anio_ciclo,
+        "ap_v": _huella_apoderados(alumno),
+        "exp": int(expira.timestamp()),
+    }
+    return jwt.encode(payload, security.SECRET_KEY, algorithm=security.ALGORITHM)
+
+
+def _validar_token_activacion(token: str, alumno: models.Catequizando):
+    error_exp = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=(
+            "Tu verificación de identidad expiró o ya no es válida. "
+            "Vuelve a ingresar los últimos 4 dígitos del celular de tu apoderado."
+        ),
+    )
+    try:
+        payload = jwt.decode(
+            token,
+            security.SECRET_KEY,
+            algorithms=[security.ALGORITHM],
+        )
+    except JWTError:
+        raise error_exp
+
+    if payload.get("scope") != _PORTAL_ACT_SCOPE:
+        raise error_exp
+    if str(payload.get("id_cateq")) != str(alumno.id_cateq):
+        raise error_exp
+    if str(payload.get("dni")) != str(alumno.dni):
+        raise error_exp
+    if payload.get("ap_v") != _huella_apoderados(alumno):
+        raise error_exp
 
 
 def _construir_ficha_portal(alumno: models.Catequizando, db: Session) -> dict:
@@ -186,9 +391,15 @@ def obtener_catequizando_portal(
     return alumno
 
 
-class PortalActivarRequest(BaseModel):
+class PortalValidarApoderadoRequest(BaseModel):
     dni: str = Field(..., max_length=12)
     ultimos4_apoderado: str = Field(..., max_length=8)
+
+
+class PortalActivarRequest(BaseModel):
+    dni: str = Field(..., max_length=12)
+    ultimos4_apoderado: str | None = Field(default=None, max_length=8)
+    activacion_token: str | None = Field(default=None, max_length=1024)
     pin: str = Field(..., max_length=8)
 
 
@@ -216,6 +427,16 @@ def _validar_pin_4(pin: str, etiqueta: str = "PIN") -> str:
     return limpio
 
 
+def _validar_ultimos4_apoderado(ultimos4: str | None) -> str:
+    limpio = (ultimos4 or "").strip()
+    if len(limpio) != 4 or not limpio.isdigit():
+        raise HTTPException(
+            status_code=400,
+            detail="Ingresa los últimos 4 dígitos del celular de tu apoderado.",
+        )
+    return limpio
+
+
 @router.get("/api/v1/portal/estado/{dni}")
 def consultar_estado_portal(
     dni: str,
@@ -223,14 +444,7 @@ def consultar_estado_portal(
     db: Session = Depends(get_db),
 ):
     ip = _ip_cliente(request)
-    _verificar_rate_limit(
-        _RL_ESTADO_IP,
-        ip,
-        _MAX_CONSULTAS_ESTADO,
-        _VENTANA_ESTADO_SEG,
-        "Demasiadas consultas seguidas. Espera un minuto e intenta nuevamente.",
-    )
-    _registrar_evento_rl(_RL_ESTADO_IP, ip, _VENTANA_ESTADO_SEG)
+    _verificar_y_registrar_estado_ip(db, ip)
 
     dni_limpio = _validar_dni_8(dni)
     alumno = _buscar_catequizando_portal(db, dni_limpio)
@@ -240,39 +454,30 @@ def consultar_estado_portal(
             detail="No encontramos un catequizando registrado con ese DNI.",
         )
 
-    primer_nombre = (alumno.nombres or "").strip().split()[0] if alumno.nombres else "Catequizando"
     return {
         "existe": True,
-        "primer_nombre": primer_nombre,
+        "primer_nombre": _primer_nombre(alumno),
         "anio_ciclo": alumno.anio_ciclo,
         "tiene_pin": bool(alumno.pin_hash),
         "tiene_apoderado": bool(_ultimos4_apoderados(alumno)),
     }
 
 
-@router.post("/api/v1/portal/activar")
-def activar_pin_portal(
-    datos: PortalActivarRequest,
+@router.post("/api/v1/portal/validar-apoderado")
+def validar_apoderado_portal(
+    datos: PortalValidarApoderadoRequest,
     request: Request,
     db: Session = Depends(get_db),
 ):
     dni_limpio = _validar_dni_8(datos.dni)
-    ultimos4 = (datos.ultimos4_apoderado or "").strip()
-    if len(ultimos4) != 4 or not ultimos4.isdigit():
-        raise HTTPException(
-            status_code=400,
-            detail="Ingresa los últimos 4 dígitos del celular de tu apoderado.",
-        )
-    pin_limpio = _validar_pin_4(datos.pin, "PIN")
+    ultimos4 = _validar_ultimos4_apoderado(datos.ultimos4_apoderado)
+    ip = _ip_cliente(request)
 
-    msg_rl = "Demasiados intentos fallidos. Espera 15 minutos e intenta nuevamente."
-    clave_ip_dni = f"{_ip_cliente(request)}:{dni_limpio}"
-    _verificar_rate_limit(_RL_PIN_FALLIDOS, clave_ip_dni, _MAX_INTENTOS_PIN_IP, _VENTANA_PIN_SEG, msg_rl)
-    _verificar_rate_limit(_RL_PIN_DNI, dni_limpio, _MAX_INTENTOS_PIN_DNI, _VENTANA_PIN_SEG, msg_rl)
+    _verificar_bloqueo_pin(db, ip, dni_limpio)
 
     alumno = _buscar_catequizando_portal(db, dni_limpio)
     if not alumno:
-        _registrar_evento_rl(_RL_PIN_FALLIDOS, clave_ip_dni, _VENTANA_PIN_SEG)
+        _registrar_fallo_pin(db, ip, dni_limpio, incluir_dni=False)
         raise HTTPException(status_code=404, detail="No encontramos un catequizando con ese DNI.")
 
     if alumno.pin_hash:
@@ -292,18 +497,81 @@ def activar_pin_portal(
         )
 
     if ultimos4 not in codigos_validos:
-        _registrar_evento_rl(_RL_PIN_FALLIDOS, clave_ip_dni, _VENTANA_PIN_SEG)
-        _registrar_evento_rl(_RL_PIN_DNI, dni_limpio, _VENTANA_PIN_SEG)
+        _registrar_fallo_pin(db, ip, dni_limpio, incluir_dni=True)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Los últimos 4 dígitos no coinciden con el celular de tu apoderado registrado.",
         )
 
+    _limpiar_rl_pin_en_sesion(db, ip, dni_limpio)
+    db.commit()
+    return {
+        "valido": True,
+        "mensaje": "Identidad verificada. Ahora crea tu PIN de 4 dígitos.",
+        "activacion_token": _crear_token_activacion(alumno),
+        "expira_en_seg": _ACT_TOKEN_SEG,
+        "primer_nombre": _primer_nombre(alumno),
+    }
+
+
+@router.post("/api/v1/portal/activar")
+def activar_pin_portal(
+    datos: PortalActivarRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    dni_limpio = _validar_dni_8(datos.dni)
+    pin_limpio = _validar_pin_4(datos.pin, "PIN")
+    token_act = (datos.activacion_token or "").strip()
+    ip = _ip_cliente(request)
+
+    _verificar_bloqueo_pin(db, ip, dni_limpio)
+
+    alumno = _buscar_catequizando_portal(db, dni_limpio)
+    if not alumno:
+        _registrar_fallo_pin(db, ip, dni_limpio, incluir_dni=False)
+        raise HTTPException(status_code=404, detail="No encontramos un catequizando con ese DNI.")
+
+    if alumno.pin_hash:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Este DNI ya tiene un PIN activado. Ingresa con tu PIN o pide un reseteo en Secretaría.",
+        )
+
+    if token_act:
+        try:
+            _validar_token_activacion(token_act, alumno)
+        except HTTPException:
+            _registrar_fallo_pin(db, ip, dni_limpio, incluir_dni=False)
+            raise
+    else:
+        # Compatibilidad temporal con APKs anteriores que aún envían ultimos4_apoderado directo
+        if not datos.ultimos4_apoderado:
+            raise HTTPException(
+                status_code=400,
+                detail="Primero valida los últimos 4 dígitos del celular de tu apoderado.",
+            )
+        ultimos4 = _validar_ultimos4_apoderado(datos.ultimos4_apoderado)
+        codigos_validos = _ultimos4_apoderados(alumno)
+        if not codigos_validos:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Aún no tienes registrado el celular de tu apoderado. "
+                    "Acércate a Secretaría para registrarlo y poder activar tu PIN."
+                ),
+            )
+        if ultimos4 not in codigos_validos:
+            _registrar_fallo_pin(db, ip, dni_limpio, incluir_dni=True)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Los últimos 4 dígitos no coinciden con el celular de tu apoderado registrado.",
+            )
+
     alumno.pin_hash = security.obtener_hash_password(pin_limpio)
+    _limpiar_rl_pin_en_sesion(db, ip, dni_limpio)
     db.commit()
     db.refresh(alumno)
-    _limpiar_rl(_RL_PIN_FALLIDOS, clave_ip_dni)
-    _limpiar_rl(_RL_PIN_DNI, dni_limpio)
 
     return {
         "mensaje": "PIN creado y activado correctamente.",
@@ -321,30 +589,27 @@ def login_portal_pin(
 ):
     dni_limpio = _validar_dni_8(datos.dni)
     pin_limpio = _validar_pin_4(datos.pin, "PIN")
+    ip = _ip_cliente(request)
 
-    msg_rl = "Demasiados intentos fallidos. Espera 15 minutos e intenta nuevamente."
-    clave_ip_dni = f"{_ip_cliente(request)}:{dni_limpio}"
-    _verificar_rate_limit(_RL_PIN_FALLIDOS, clave_ip_dni, _MAX_INTENTOS_PIN_IP, _VENTANA_PIN_SEG, msg_rl)
-    _verificar_rate_limit(_RL_PIN_DNI, dni_limpio, _MAX_INTENTOS_PIN_DNI, _VENTANA_PIN_SEG, msg_rl)
+    _verificar_bloqueo_pin(db, ip, dni_limpio)
 
     alumno = _buscar_catequizando_portal(db, dni_limpio)
     if not alumno or not alumno.pin_hash:
-        _registrar_evento_rl(_RL_PIN_FALLIDOS, clave_ip_dni, _VENTANA_PIN_SEG)
+        _registrar_fallo_pin(db, ip, dni_limpio, incluir_dni=False)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="DNI o PIN incorrectos.",
         )
 
     if not security.verificar_password(pin_limpio, alumno.pin_hash):
-        _registrar_evento_rl(_RL_PIN_FALLIDOS, clave_ip_dni, _VENTANA_PIN_SEG)
-        _registrar_evento_rl(_RL_PIN_DNI, dni_limpio, _VENTANA_PIN_SEG)
+        _registrar_fallo_pin(db, ip, dni_limpio, incluir_dni=True)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="PIN incorrecto. Verifica e intenta nuevamente.",
         )
 
-    _limpiar_rl(_RL_PIN_FALLIDOS, clave_ip_dni)
-    _limpiar_rl(_RL_PIN_DNI, dni_limpio)
+    _limpiar_rl_pin_en_sesion(db, ip, dni_limpio)
+    db.commit()
     return {
         "access_token": _crear_token_portal(alumno),
         "token_type": "bearer",
@@ -369,25 +634,21 @@ def cambiar_pin_portal(
 ):
     pin_actual = _validar_pin_4(datos.pin_actual, "PIN actual")
     pin_nuevo = _validar_pin_4(datos.pin_nuevo, "nuevo PIN")
+    ip = _ip_cliente(request)
 
-    msg_rl = "Demasiados intentos fallidos. Espera 15 minutos e intenta nuevamente."
-    clave_ip_dni = f"{_ip_cliente(request)}:{alumno.dni}"
-    _verificar_rate_limit(_RL_PIN_FALLIDOS, clave_ip_dni, _MAX_INTENTOS_PIN_IP, _VENTANA_PIN_SEG, msg_rl)
-    _verificar_rate_limit(_RL_PIN_DNI, alumno.dni, _MAX_INTENTOS_PIN_DNI, _VENTANA_PIN_SEG, msg_rl)
+    _verificar_bloqueo_pin(db, ip, alumno.dni)
 
     if not security.verificar_password(pin_actual, alumno.pin_hash or ""):
-        _registrar_evento_rl(_RL_PIN_FALLIDOS, clave_ip_dni, _VENTANA_PIN_SEG)
-        _registrar_evento_rl(_RL_PIN_DNI, alumno.dni, _VENTANA_PIN_SEG)
+        _registrar_fallo_pin(db, ip, alumno.dni, incluir_dni=True)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Tu PIN actual es incorrecto.")
 
     if pin_actual == pin_nuevo:
         raise HTTPException(status_code=400, detail="El nuevo PIN debe ser distinto al PIN actual.")
 
     alumno.pin_hash = security.obtener_hash_password(pin_nuevo)
+    _limpiar_rl_pin_en_sesion(db, ip, alumno.dni)
     db.commit()
     db.refresh(alumno)
-    _limpiar_rl(_RL_PIN_FALLIDOS, clave_ip_dni)
-    _limpiar_rl(_RL_PIN_DNI, alumno.dni)
 
     return {
         "mensaje": "PIN actualizado correctamente.",

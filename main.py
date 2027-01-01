@@ -1,6 +1,7 @@
 import logging
 import re
 import uuid
+from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -75,6 +76,25 @@ with engine.connect() as conn:
             except Exception:
                 pass
 
+    # Limpieza inicial de registros antiguos expirados de rate limiting (más de 24 h)
+    try:
+        ahora_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        corte_rl = ahora_utc - timedelta(hours=24)
+        conn.execute(
+            text(
+                "DELETE FROM portal_rate_limits "
+                "WHERE actualizado_en < :corte "
+                "AND (bloqueado_hasta IS NULL OR bloqueado_hasta < :ahora)"
+            ),
+            {"corte": corte_rl, "ahora": ahora_utc},
+        )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
 app = FastAPI(
     title="API ERP Parroquia - Confirmación",
     description="Backend centralizado para gestión logística y financiera",
@@ -131,6 +151,7 @@ _NOMBRES_CAMPOS_VISIBLES = {
     "pin_actual": "PIN actual",
     "pin_nuevo": "Nuevo PIN",
     "ultimos4_apoderado": "Últimos 4 dígitos del celular del apoderado",
+    "activacion_token": "Token de activación",
     "codigo": "Código",
     "codigo_servicio": "Código de servicio",
     "codigo_boleta": "Código de boleta física",

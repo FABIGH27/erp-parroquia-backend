@@ -1,6 +1,6 @@
 -- ==============================================================================
--- ESQUEMA EN PRODUCCIÓN (erp_parroquia - TiDB Cloud / 12 tablas, 105 columnas)
--- Sincronizado con models.py, Cloudflare R2, observacion, portal PIN/foto/cuota, TMP-* y UNIQUE.
+-- ESQUEMA EN PRODUCCIÓN (erp_parroquia - TiDB Cloud / 13 tablas, 110 columnas)
+-- Sincronizado con models.py, Cloudflare R2, observacion, portal PIN/foto/cuota, rate limit, TMP-* y UNIQUE.
 -- ==============================================================================
 CREATE DATABASE IF NOT EXISTS erp_parroquia
     CHARACTER SET utf8mb4
@@ -8,7 +8,7 @@ CREATE DATABASE IF NOT EXISTS erp_parroquia
 USE erp_parroquia;
 
 -- ==============================================================================
--- 1. MÓDULO DE SEGURIDAD (RBAC, CLAVES WEB Y CONFIGURACIÓN)
+-- 1. MÓDULO DE SEGURIDAD (RBAC, CLAVES WEB, CONFIGURACIÓN Y RATE LIMITING)
 -- ==============================================================================
 
 CREATE TABLE IF NOT EXISTS roles (
@@ -40,6 +40,15 @@ CREATE TABLE IF NOT EXISTS claves_temporales (
 CREATE TABLE IF NOT EXISTS configuracion_sistema (
     clave VARCHAR(50) PRIMARY KEY,
     valor VARCHAR(100) NOT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS portal_rate_limits (
+    clave VARCHAR(120) PRIMARY KEY,
+    intentos INT NOT NULL DEFAULT 0,
+    ventana_inicio DATETIME NOT NULL,
+    bloqueado_hasta DATETIME NULL,
+    actualizado_en DATETIME NOT NULL,
+    INDEX ix_portal_rate_limits_actualizado_en (actualizado_en)
 ) ENGINE=InnoDB;
 
 -- ==============================================================================

@@ -213,3 +213,13 @@ class ConfiguracionSistema(Base):
 
     clave = Column(String(50), primary_key=True)
     valor = Column(String(100), nullable=False)
+
+
+class PortalRateLimit(Base):
+    __tablename__ = "portal_rate_limits"
+
+    clave = Column(String(120), primary_key=True)
+    intentos = Column(Integer, default=0, nullable=False)
+    ventana_inicio = Column(DateTime, nullable=False)
+    bloqueado_hasta = Column(DateTime, nullable=True)
+    actualizado_en = Column(DateTime, default=_ahora_utc_naive, nullable=False, index=True)
